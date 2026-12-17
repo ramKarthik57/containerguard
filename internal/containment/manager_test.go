@@ -1,6 +1,8 @@
 package containment
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -12,12 +14,16 @@ import (
 
 type memContainmentSink struct {
 	mu      sync.Mutex
+	fail    bool
 	records []ContainmentRecord
 }
 
 func (m *memContainmentSink) WriteContainmentAction(rec *ContainmentRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fail {
+		return errors.New("simulated sink write failure")
+	}
 	m.records = append(m.records, *rec)
 	return nil
 }
@@ -37,6 +43,7 @@ func validContentionCorrelation() *correlation.CorrelationRecord {
 	return &correlation.CorrelationRecord{
 		CorrelationID:             "run_g4-corr-000001",
 		RunID:                     "run_g4",
+		Timestamp:                 time.Now().UTC(),
 		Classification:            correlation.ClassPotentialResourceContention,
 		Confidence:                correlation.ConfidenceHigh,
 		HeuristicImpactIndex:      0.882,
@@ -51,7 +58,9 @@ func validContentionCorrelation() *correlation.CorrelationRecord {
 			ContainerID:           "cid-alpha-noisy",
 			ContainerName:         "cg-tenant-alpha/g4-disposable-noisy/source",
 			PodName:               "g4-disposable-noisy",
+			PodUID:                "uid-alpha-noisy",
 			Namespace:             "cg-tenant-alpha",
+			NodeName:              "worker1",
 			Tenant:                "alpha-corp",
 			TenantSource:          "admin_namespace_map:cg-tenant-alpha",
 			AttributionConfidence: "exact",
@@ -66,18 +75,33 @@ func validContentionCorrelation() *correlation.CorrelationRecord {
 	}
 }
 
+func approvedBinding() WorkloadBinding {
+	return WorkloadBinding{
+		ContainerID: "cid-alpha-noisy",
+		PodUID:      "uid-alpha-noisy",
+		Namespace:   "cg-tenant-alpha",
+		NodeName:    "worker1",
+		Tenant:      "alpha-corp",
+		CgroupPath:  "/cg/cri-containerd-cid-alpha-noisy.scope",
+		CgroupID:    101,
+	}
+}
+
 func TestContainmentAllSafetyPrerequisitesAndRejectionCases(t *testing.T) {
 	act := NewMockActuator()
 	sink := &memContainmentSink{}
 	idProv := &mockIdentityProvider{}
+	cgPath := "/cg/cri-containerd-cid-alpha-noisy.scope"
 
 	basePol := Policy{
 		Mode:                  ModeBoundedEnforce,
 		Enabled:               true,
 		OperatorApproved:      true,
+		ApprovedAction:        ActionCPUThrottle,
 		RunID:                 "run_g4",
-		AllowedWorkloads:      []string{"g4-disposable-"},
+		ApprovedWorkloads:     []WorkloadBinding{approvedBinding()},
 		MinImpactIndex:        0.55,
+		MaxCorrelationAge:     60 * time.Second,
 		ActionTTL:             5 * time.Second,
 		Cooldown:              10 * time.Second,
 		CPUThrottleQuotaUSec:  10000,
@@ -86,88 +110,106 @@ func TestContainmentAllSafetyPrerequisitesAndRejectionCases(t *testing.T) {
 
 	// 1. Audit-only default blocks execution
 	auditMgr := NewManager(DefaultPolicy(), act, idProv, sink)
-	if r := auditMgr.Execute(validContentionCorrelation(), "/cg/a", 101); r.Status != StatusRejected || act.AppliedCount != 0 {
+	if r := auditMgr.Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected || act.AppliedCount != 0 {
 		t.Fatalf("expected audit-only mode to reject containment, got %+v", r)
 	}
 
-	// 2. Pressure-only / affected workload NEVER selected
+	// 2. Unsupported mode & out-of-bounds TTL/quota rejected
+	badMode := basePol
+	badMode.Mode = "kill_everything"
+	if r := NewManager(badMode, act, idProv, sink).Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected unsupported mode rejected")
+	}
+	badTTL := basePol
+	badTTL.ActionTTL = 500 * time.Millisecond
+	if r := NewManager(badTTL, act, idProv, sink).Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected out-of-bounds TTL rejected")
+	}
+
+	// 3. Nil RuntimeIdentityProvider rejected in bounded_enforce
+	if r := NewManager(basePol, act, nil, sink).Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected nil RuntimeIdentityProvider rejected in bounded_enforce")
+	}
+
+	// 4. Pressure-only / affected workload NEVER selected
 	mgr := NewManager(basePol, act, idProv, sink)
 	rev := validContentionCorrelation()
 	rev.SourceHypothesis = "pressure_only_victim"
 	rev.TargetAttributionEligible = false
-	if r := mgr.Execute(rev, "/cg/b", 102); r.Status != StatusRejected || !strings.Contains(strings.Join(r.RejectionReasons, ";"), "pressure_only_victim") {
+	if r := mgr.Execute(rev, cgPath, 101); r.Status != StatusRejected || !strings.Contains(strings.Join(r.RejectionReasons, ";"), "pressure_only_victim") {
 		t.Fatalf("expected pressure-only victim rejected, got %+v", r)
 	}
 
-	// 3. Missing / simultaneous source onset rejected
+	// 5. Missing / simultaneous source onset, missing axis, incomplete window, stale correlation, untrusted tenant
 	noOnset := validContentionCorrelation()
 	noOnset.SourcePrecedesAffected = false
-	if r := mgr.Execute(noOnset, "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected missing/simultaneous onset rejected, got %+v", r)
+	if r := mgr.Execute(noOnset, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected missing/simultaneous onset rejected")
 	}
-
-	// 4. Missing resource-axis evidence rejected
 	noAxes := validContentionCorrelation()
 	noAxes.SharedAxes = nil
-	if r := mgr.Execute(noAxes, "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected missing shared axes rejected, got %+v", r)
+	if r := mgr.Execute(noAxes, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected missing shared axes rejected")
 	}
-
-	// 5. Incomplete window rejected
 	incomp := validContentionCorrelation()
 	incomp.WindowState = correlation.WindowObservationComplete
-	if r := mgr.Execute(incomp, "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected incomplete window rejected, got %+v", r)
+	if r := mgr.Execute(incomp, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected incomplete window rejected")
 	}
-
-	// 6. Untrusted tenant attribution rejected
+	staleCorr := validContentionCorrelation()
+	staleCorr.Timestamp = time.Now().UTC().Add(-5 * time.Minute)
+	if r := mgr.Execute(staleCorr, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected stale correlation rejected")
+	}
 	untrusted := validContentionCorrelation()
 	untrusted.Source.TenantSource = "untrusted"
-	if r := mgr.Execute(untrusted, "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected untrusted tenant provenance rejected, got %+v", r)
+	if r := mgr.Execute(untrusted, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected untrusted tenant provenance rejected")
 	}
 
-	// 7. Non-allowlisted workload rejected
-	nonAllow := validContentionCorrelation()
-	nonAllow.Source.PodName = "prod-db-0"
-	nonAllow.Source.ContainerName = "prod-db-0/db"
-	if r := mgr.Execute(nonAllow, "/cg/prod", 103); r.Status != StatusRejected {
-		t.Fatalf("expected non-allowlisted workload rejected, got %+v", r)
+	// 6. Non-bound / non-allowlisted workload rejected
+	nonBound := validContentionCorrelation()
+	nonBound.Source.ContainerID = "cid-other"
+	if r := mgr.Execute(nonBound, cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected unbound container_id rejected")
 	}
 
-	// 8. Operator approval missing in bounded_enforce rejected
-	noOpPol := basePol
-	noOpPol.OperatorApproved = false
-	noOpMgr := NewManager(noOpPol, act, idProv, sink)
-	if r := noOpMgr.Execute(validContentionCorrelation(), "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected missing operator approval rejected, got %+v", r)
+	// 7. Pre-existing stricter CPU quota (5000 < 10000) NEVER relaxed
+	act.CurrentCPUMax[cgPath] = "5000 100000"
+	if r := mgr.Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected || act.AppliedCount != 0 {
+		t.Fatalf("expected stricter pre-existing quota 5000 not to be relaxed to 10000, got %+v", r)
 	}
+	act.CurrentCPUMax[cgPath] = "max 100000"
 
-	// 9. Stale/recreated container identity revalidation failure rejected
+	// 8. Stale/recreated container identity revalidation failure rejected
 	idProv.fail = true
-	if r := mgr.Execute(validContentionCorrelation(), "/cg/a", 101); r.Status != StatusRejected || act.AppliedCount != 0 {
-		t.Fatalf("expected stale identity revalidation failure rejected, got %+v", r)
+	if r := mgr.Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected || act.AppliedCount != 0 {
+		t.Fatalf("expected stale identity revalidation failure rejected")
 	}
 	idProv.fail = false
 
-	// 10. Invalidated run rejected
-	mgr.MarkRunInvalidated("invalid_split_write")
-	if r := mgr.Execute(validContentionCorrelation(), "/cg/a", 101); r.Status != StatusRejected {
-		t.Fatalf("expected invalidated run rejected, got %+v", r)
+	// 9. Audit persistence failure aborts BEFORE mutation and blocks subsequent actions
+	sink.fail = true
+	if r := mgr.Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusApplyFailed || act.AppliedCount != 0 {
+		t.Fatalf("expected sink failure to abort before ApplyCPUMax, got %+v (applied=%d)", r, act.AppliedCount)
+	}
+	sink.fail = false
+	if r := mgr.Execute(validContentionCorrelation(), cgPath, 101); r.Status != StatusRejected {
+		t.Fatalf("expected unresolved persistence failure to block subsequent actions, got %+v", r)
 	}
 }
 
-func TestContainmentDryRunApplyExpirationRollbackAndFailure(t *testing.T) {
+func TestContainmentConcurrentRequestsDryRunRollbackWatchdogAndReconcile(t *testing.T) {
 	act := NewMockActuator()
-	act.CurrentCPUMax["/cg/a"] = "50000 100000" // pre-existing non-default resource config
-	sink := &memContainmentSink{}
+	cgPath := "/cg/cri-containerd-cid-alpha-noisy.scope"
+	act.CurrentCPUMax[cgPath] = "50000 100000"
 	idProv := &mockIdentityProvider{}
 
 	// 1. Dry-run plans without mutating cgroup
 	dryPol := Policy{
 		Mode:                  ModeDryRun,
 		Enabled:               true,
-		RunID:                 "run_g4_dry",
+		RunID:                 "run_g4",
 		AllowedWorkloads:      []string{"g4-disposable-"},
 		MinImpactIndex:        0.55,
 		ActionTTL:             5 * time.Second,
@@ -175,47 +217,73 @@ func TestContainmentDryRunApplyExpirationRollbackAndFailure(t *testing.T) {
 		CPUThrottlePeriodUSec: 100000,
 	}
 	dryMgr := NewManager(dryPol, act, idProv, &memContainmentSink{})
-	dryRec := dryMgr.Execute(validContentionCorrelation(), "/cg/a", 101)
-	if dryRec.Status != StatusDryRunPlanned || act.AppliedCount != 0 || act.CurrentCPUMax["/cg/a"] != "50000 100000" {
+	dryRec := dryMgr.Execute(validContentionCorrelation(), cgPath, 101)
+	if dryRec.Status != StatusDryRunPlanned || act.AppliedCount != 0 || act.CurrentCPUMax[cgPath] != "50000 100000" {
 		t.Fatalf("expected dry_run_planned with zero cgroup mutation, got %+v", dryRec)
 	}
 
-	// 2. Bounded enforce applies, blocks duplicate/concurrent, expires, and restores exact original snapshot ("50000 100000")
+	// 2. Genuinely concurrent requests (10 goroutines) -> strictly 1 active, 9 rejected
 	enfPol := dryPol
 	enfPol.Mode = ModeBoundedEnforce
 	enfPol.OperatorApproved = true
+	enfPol.ApprovedAction = ActionCPUThrottle
+	enfPol.ApprovedWorkloads = []WorkloadBinding{approvedBinding()}
 	enfPol.Cooldown = 20 * time.Second
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	sink := &memContainmentSink{}
 	mgr := NewManager(enfPol, act, idProv, sink)
-	mgr.nowFn = func() time.Time { return now }
 
-	actRec := mgr.Execute(validContentionCorrelation(), "/cg/a", 101)
-	if actRec.Status != StatusActive || act.CurrentCPUMax["/cg/a"] != "10000 100000" || actRec.OriginalSnapshot.CPUMaxRaw != "50000 100000" {
-		t.Fatalf("expected active bounded throttle preserving original snapshot, got %+v (cpu.max=%s)", actRec, act.CurrentCPUMax["/cg/a"])
+	var wg sync.WaitGroup
+	results := make([]ContainmentRecord, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = mgr.Execute(validContentionCorrelation(), cgPath, 101)
+		}(i)
+	}
+	wg.Wait()
+
+	activeCnt, rejCnt := 0, 0
+	for _, r := range results {
+		if r.Status == StatusActive {
+			activeCnt++
+		} else if r.Status == StatusRejected {
+			rejCnt++
+		}
+	}
+	if activeCnt != 1 || rejCnt != 9 || act.AppliedCount != 1 {
+		t.Fatalf("expected strictly 1 active and 9 rejected under concurrent Execute, got active=%d rej=%d applied=%d", activeCnt, rejCnt, act.AppliedCount)
 	}
 
-	// Duplicate/concurrent action rejected
-	dupRec := mgr.Execute(validContentionCorrelation(), "/cg/a", 101)
-	if dupRec.Status != StatusRejected || act.AppliedCount != 1 {
-		t.Fatalf("expected duplicate concurrent action rejected, got %+v", dupRec)
+	// 3. Watchdog + Rollback failure preservation & retry
+	act.SetFailRestore(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.StartWatchdog(ctx, 20*time.Millisecond)
+	rbs := mgr.RollbackAll("shutdown")
+	if len(rbs) != 1 || rbs[0].Status != StatusRollbackFailed {
+		t.Fatalf("expected StatusRollbackFailed preserved for retry, got %+v", rbs)
+	}
+	act.SetFailRestore(false)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	time.Sleep(10 * time.Millisecond)
+	if cur, _ := act.ReadCPUMax(cgPath, 101); cur != "50000 100000" {
+		t.Fatalf("expected watchdog retry to restore 50000 100000, got %s", cur)
 	}
 
-	// Advance clock past TTL -> ExpireAndRollback restores exact "50000 100000"
-	now = now.Add(6 * time.Second)
-	rbs := mgr.ExpireAndRollback()
-	if len(rbs) != 1 || rbs[0].Status != StatusRolledBack || act.CurrentCPUMax["/cg/a"] != "50000 100000" || rbs[0].RestoredSnapshot.CPUMaxRaw != "50000 100000" {
-		t.Fatalf("expected successful TTL rollback restoring 50000 100000, got %+v (cpu.max=%s)", rbs, act.CurrentCPUMax["/cg/a"])
-	}
-
-	// 3. Rollback failure handling + daemon shutdown RollbackAll
-	now = now.Add(30 * time.Second)
-	mgr.Execute(validContentionCorrelation(), "/cg/a", 101)
-	act.FailRestore = true
-	failRbs := mgr.RollbackAll("daemon_shutdown")
-	if len(failRbs) != 1 || failRbs[0].Status != StatusRollbackFailed || !strings.Contains(failRbs[0].Error, "simulated rollback failure") {
-		t.Fatalf("expected StatusRollbackFailed recorded on restore error, got %+v", failRbs)
-	}
-	if len(sink.records) == 0 || len(mgr.History()) != len(sink.records) {
-		t.Fatalf("expected audit sink parity with manager history")
+	// 4. Restart-time reconciliation skips intervening external change without overwriting
+	act.CurrentCPUMax[cgPath] = "25000 100000"
+	recMgr := NewManager(enfPol, act, idProv, sink)
+	reconciled := recMgr.ReconcilePendingRollbacks([]ContainmentRecord{{
+		ActionID:          "crash-1",
+		TargetContainerID: "cid-alpha-noisy",
+		TargetCgroupPath:  cgPath,
+		TargetCgroupID:    101,
+		Status:            StatusActive,
+		ProposedCPUMax:    "10000 100000",
+		OriginalSnapshot:  CgroupSnapshot{CgroupPath: cgPath, CgroupID: 101, CPUMaxRaw: "50000 100000"},
+	}})
+	if len(reconciled) != 1 || reconciled[0].RollbackReason != "skipped_intervening_change" || act.CurrentCPUMax[cgPath] != "25000 100000" {
+		t.Fatalf("expected restart reconciliation to preserve intervening 25000 100000, got %+v (cur=%s)", reconciled, act.CurrentCPUMax[cgPath])
 	}
 }

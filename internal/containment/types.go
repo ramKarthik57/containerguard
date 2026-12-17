@@ -27,6 +27,7 @@ type ActionStatus string
 
 const (
 	StatusRejected       ActionStatus = "rejected"
+	StatusIntentPending  ActionStatus = "intent_pending"
 	StatusDryRunPlanned  ActionStatus = "dry_run_planned"
 	StatusActive         ActionStatus = "active"
 	StatusRolledBack     ActionStatus = "rolled_back"
@@ -34,17 +35,31 @@ const (
 	StatusApplyFailed    ActionStatus = "apply_failed"
 )
 
+// WorkloadBinding binds an approved disposable workload to its immutable runtime and Kubernetes identity.
+type WorkloadBinding struct {
+	ContainerID string `json:"container_id"`
+	PodUID      string `json:"pod_uid,omitempty"`
+	Namespace   string `json:"namespace,omitempty"`
+	NodeName    string `json:"node_name,omitempty"`
+	Tenant      string `json:"tenant"`
+	CgroupPath  string `json:"cgroup_path,omitempty"`
+	CgroupID    uint64 `json:"cgroup_id,omitempty"`
+}
+
 // Policy configures strict safety prerequisites for Gate G4 reversible containment.
 type Policy struct {
 	Mode                  Mode
 	Enabled               bool
 	OperatorApproved      bool // explicit operator authorization required for bounded_enforce
+	ApprovedAction        ActionType
 	RunID                 string
-	AllowedWorkloads      []string // explicit allowlist of disposable pod/container prefixes or exact names
+	AllowedWorkloads      []string          // explicit allowlist of disposable pod/container prefixes for dry-run
+	ApprovedWorkloads     []WorkloadBinding // immutable identity bindings required for bounded_enforce
 	MinImpactIndex        float64
+	MaxCorrelationAge     time.Duration
 	ActionTTL             time.Duration
 	Cooldown              time.Duration
-	CPUThrottleQuotaUSec  int64  // e.g. 10000 (10% of 100ms period)
+	CPUThrottleQuotaUSec  int64  // [1000, 500000]
 	CPUThrottlePeriodUSec uint64 // e.g. 100000
 	CgroupRoot            string
 }
@@ -55,7 +70,9 @@ func DefaultPolicy() Policy {
 		Mode:                  ModeAudit,
 		Enabled:               false,
 		OperatorApproved:      false,
+		ApprovedAction:        ActionCPUThrottle,
 		MinImpactIndex:        0.55,
+		MaxCorrelationAge:     60 * time.Second,
 		ActionTTL:             6 * time.Second,
 		Cooldown:              10 * time.Second,
 		CPUThrottleQuotaUSec:  10000,

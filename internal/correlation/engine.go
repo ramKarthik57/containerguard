@@ -49,6 +49,14 @@ type Engine struct {
 	runInvalidated  bool
 	invalReason     string
 	accounting      EngineAccounting
+	onCorrelation   func(CorrelationRecord)
+}
+
+// SetCorrelationObserver registers a non-blocking callback invoked when a correlation record is persisted.
+func (e *Engine) SetCorrelationObserver(fn func(CorrelationRecord)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onCorrelation = fn
 }
 
 // NewEngine creates a bounded asynchronous Gate G3 correlation engine.
@@ -632,8 +640,8 @@ func (e *Engine) assessPair(
 	vicOnset := findFirstAnomalyTime(vicSamples, vicRef, w.PreEventStart, w.ObservationEnd, vicDevs, e.cfg)
 
 	vicStartedBeforeSource := vicDeprived && !vicOnset.IsZero() && vicOnset.Before(t0.Add(-1*time.Second))
-	// G4 prerequisite: Missing or ambiguous source onset CANNOT satisfy verified temporal precedence.
-	if !vicStartedBeforeSource && vicDeprived && !srcOnset.IsZero() && !vicOnset.IsZero() && !vicOnset.Before(srcOnset) {
+	// G4-005 prerequisite: Require strictly established source-before-victim precedence (reject simultaneous onset).
+	if !vicStartedBeforeSource && vicDeprived && !srcOnset.IsZero() && !vicOnset.IsZero() && vicOnset.After(srcOnset) {
 		rec.SourcePrecedesAffected = true
 	}
 
@@ -814,7 +822,11 @@ func (e *Engine) persistAndRecord(rec CorrelationRecord) bool {
 	} else {
 		e.recent = append(e.recent, rec)
 	}
+	obs := e.onCorrelation
 	e.mu.Unlock()
+	if obs != nil {
+		obs(rec)
+	}
 	return true
 }
 

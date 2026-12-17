@@ -12,20 +12,22 @@ import (
 // Actuator applies and rolls back reversible cgroup v2 resource limits.
 type Actuator interface {
 	Snapshot(cgroupPath string, expectedInode uint64) (CgroupSnapshot, error)
+	ReadCPUMax(cgroupPath string, expectedInode uint64) (string, error)
 	ApplyCPUMax(cgroupPath string, expectedInode uint64, cpuMax string) error
 	Restore(snap CgroupSnapshot) error
 }
 
-// CgroupV2Actuator performs safe, inode-verified, reversible writes to cgroup v2 cpu.max.
+// CgroupV2Actuator performs safe, inode-verified, leaf-constrained, reversible writes to cgroup v2 cpu.max.
 type CgroupV2Actuator struct {
 	CgroupRoot string
 }
 
 func (a *CgroupV2Actuator) resolveAndVerify(cgroupPath string, expectedInode uint64) (string, error) {
-	if cgroupPath == "" {
-		return "", fmt.Errorf("empty cgroup path")
+	clean := filepath.ToSlash(filepath.Clean(cgroupPath))
+	if clean == "" || clean == "/" || clean == "." || strings.Contains(clean, "..") || strings.HasSuffix(clean, ".slice") {
+		return "", fmt.Errorf("unsafe or non-leaf cgroup path %q rejected", cgroupPath)
 	}
-	full := filepath.Join(a.CgroupRoot, filepath.FromSlash(cgroupPath))
+	full := filepath.Join(a.CgroupRoot, filepath.FromSlash(clean))
 	st, err := os.Stat(full)
 	if err != nil {
 		return "", fmt.Errorf("stat cgroup %s: %w", full, err)
@@ -35,6 +37,18 @@ func (a *CgroupV2Actuator) resolveAndVerify(cgroupPath string, expectedInode uin
 		return "", fmt.Errorf("cgroup inode mismatch on %s (expected=%d)", cgroupPath, expectedInode)
 	}
 	return full, nil
+}
+
+func (a *CgroupV2Actuator) ReadCPUMax(cgroupPath string, expectedInode uint64) (string, error) {
+	full, err := a.resolveAndVerify(cgroupPath, expectedInode)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(filepath.Join(full, "cpu.max"))
+	if err != nil {
+		return "", fmt.Errorf("reading cpu.max: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 func (a *CgroupV2Actuator) Snapshot(cgroupPath string, expectedInode uint64) (CgroupSnapshot, error) {
@@ -86,6 +100,22 @@ func NewMockActuator() *MockActuator {
 	return &MockActuator{
 		CurrentCPUMax: map[string]string{},
 	}
+}
+
+func (m *MockActuator) SetFailRestore(v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.FailRestore = v
+}
+
+func (m *MockActuator) ReadCPUMax(cgroupPath string, expectedInode uint64) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	val, ok := m.CurrentCPUMax[cgroupPath]
+	if !ok {
+		return "max 100000", nil
+	}
+	return val, nil
 }
 
 func (m *MockActuator) Snapshot(cgroupPath string, expectedInode uint64) (CgroupSnapshot, error) {

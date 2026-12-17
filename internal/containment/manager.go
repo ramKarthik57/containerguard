@@ -1,7 +1,9 @@
 package containment
 
 import (
+	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -9,21 +11,30 @@ import (
 	"cg-smoke-test/internal/correlation"
 )
 
-// Manager orchestrates strict Gate G4 eligibility checks, dry-run planning,
-// bounded reversible enforcement, and automatic/shutdown rollback.
+const (
+	MinActionTTL        = 1 * time.Second
+	MaxActionTTL        = 60 * time.Second
+	MinCPUThrottleQuota = int64(1000)
+	MaxCPUThrottleQuota = int64(500000)
+	DefaultMaxCorrAge   = 60 * time.Second
+)
+
+// Manager orchestrates strict Gate G4 eligibility checks, atomic reservation,
+// durable intent logging, bounded reversible enforcement, and crash-safe rollback.
 type Manager struct {
-	mu          sync.Mutex
-	policy      Policy
-	actuator    Actuator
-	idProvider  RuntimeIdentityProvider
-	sink        Sink
-	seq         uint64
-	runInval    bool
-	invalReason string
-	active      map[string]*ContainmentRecord // containerID -> active record
-	lastAction  map[string]time.Time          // containerID -> last action time
-	history     []ContainmentRecord
-	nowFn       func() time.Time
+	mu           sync.Mutex
+	policy       Policy
+	actuator     Actuator
+	idProvider   RuntimeIdentityProvider
+	sink         Sink
+	seq          uint64
+	runInval     bool
+	invalReason  string
+	persistInval bool
+	active       map[string]*ContainmentRecord // containerID -> active/pending record
+	lastAction   map[string]time.Time          // containerID -> last action time
+	history      []ContainmentRecord
+	nowFn        func() time.Time
 }
 
 // NewManager constructs a Gate G4 containment manager (defaults to audit-only).
@@ -31,14 +42,14 @@ func NewManager(pol Policy, act Actuator, idProv RuntimeIdentityProvider, sink S
 	if pol.Mode == "" {
 		pol.Mode = ModeAudit
 	}
-	if pol.ActionTTL <= 0 {
-		pol.ActionTTL = 6 * time.Second
+	if pol.MaxCorrelationAge <= 0 {
+		pol.MaxCorrelationAge = DefaultMaxCorrAge
 	}
 	if pol.CPUThrottlePeriodUSec == 0 {
 		pol.CPUThrottlePeriodUSec = 100000
 	}
-	if pol.CPUThrottleQuotaUSec <= 0 {
-		pol.CPUThrottleQuotaUSec = 10000
+	if pol.ApprovedAction == "" {
+		pol.ApprovedAction = ActionCPUThrottle
 	}
 	return &Manager{
 		policy:     pol,
@@ -59,11 +70,42 @@ func (m *Manager) MarkRunInvalidated(reason string) {
 	m.invalReason = reason
 }
 
-// EvaluateAndPlan checks all mandatory safety prerequisites without mutating any cgroup.
-func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath string, cgroupID uint64) (EligibilityDecision, *ActionPlan) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// StartWatchdog runs an independent periodic expiration & rollback loop until ctx cancels.
+func (m *Manager) StartWatchdog(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m.ExpireAndRollback()
+			}
+		}
+	}()
+}
 
+// ReconcilePendingRollbacks restores any un-rolled-back active/intent_pending records recovered after restart.
+func (m *Manager) ReconcilePendingRollbacks(pending []ContainmentRecord) []ContainmentRecord {
+	var out []ContainmentRecord
+	for i := range pending {
+		r := pending[i]
+		if r.Status != StatusActive && r.Status != StatusIntentPending && r.Status != StatusRollbackFailed {
+			continue
+		}
+		if r.OriginalSnapshot.CgroupPath == "" || r.OriginalSnapshot.CPUMaxRaw == "" {
+			continue
+		}
+		out = append(out, m.rollbackRecord(&r, "restart_reconciliation"))
+	}
+	return out
+}
+
+func (m *Manager) evaluateLocked(rec *correlation.CorrelationRecord, cgroupPath string, cgroupID uint64) (EligibilityDecision, *ActionPlan) {
 	var reasons []string
 	if rec == nil {
 		return EligibilityDecision{Eligible: false, Reasons: []string{"nil correlation record"}}, nil
@@ -71,8 +113,30 @@ func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath
 	if m.runInval {
 		reasons = append(reasons, "run invalidated: "+m.invalReason)
 	}
-	if !m.policy.Enabled || m.policy.Mode == ModeAudit {
-		reasons = append(reasons, fmt.Sprintf("containment disabled or mode=%s (audit-only)", m.policy.Mode))
+	if m.persistInval {
+		reasons = append(reasons, "audit persistence invalidated: refusing new containment actions")
+	}
+	switch m.policy.Mode {
+	case ModeAudit:
+		reasons = append(reasons, "containment mode=audit (audit-only)")
+	case ModeDryRun, ModeBoundedEnforce:
+	default:
+		reasons = append(reasons, fmt.Sprintf("unsupported containment mode=%q", m.policy.Mode))
+	}
+	if !m.policy.Enabled {
+		reasons = append(reasons, "containment disabled")
+	}
+	if m.policy.ActionTTL < MinActionTTL || m.policy.ActionTTL > MaxActionTTL {
+		reasons = append(reasons, fmt.Sprintf("action_ttl=%s out of bounds [%s, %s]", m.policy.ActionTTL, MinActionTTL, MaxActionTTL))
+	}
+	if m.policy.CPUThrottleQuotaUSec < MinCPUThrottleQuota || m.policy.CPUThrottleQuotaUSec > MaxCPUThrottleQuota {
+		reasons = append(reasons, fmt.Sprintf("cpu_throttle_quota_usec=%d out of bounds [%d, %d]", m.policy.CPUThrottleQuotaUSec, MinCPUThrottleQuota, MaxCPUThrottleQuota))
+	}
+	if m.policy.RunID != "" && rec.RunID != "" && rec.RunID != m.policy.RunID {
+		reasons = append(reasons, fmt.Sprintf("run_id mismatch (corr=%q != policy=%q)", rec.RunID, m.policy.RunID))
+	}
+	if m.policy.MaxCorrelationAge > 0 && !rec.Timestamp.IsZero() && m.nowFn().Sub(rec.Timestamp) > m.policy.MaxCorrelationAge {
+		reasons = append(reasons, fmt.Sprintf("stale correlation (age=%s > max=%s)", m.nowFn().Sub(rec.Timestamp).Round(time.Millisecond), m.policy.MaxCorrelationAge))
 	}
 	if rec.WindowState != correlation.WindowFinalized {
 		reasons = append(reasons, fmt.Sprintf("incomplete correlation window_state=%s (must be finalized)", rec.WindowState))
@@ -87,7 +151,7 @@ func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath
 		reasons = append(reasons, "target_attribution_eligible=false")
 	}
 	if !rec.SourcePrecedesAffected {
-		reasons = append(reasons, "source_precedes_affected=false (missing or late source onset)")
+		reasons = append(reasons, "source_precedes_affected=false (missing or simultaneous source onset)")
 	}
 	if len(rec.SharedAxes) == 0 {
 		reasons = append(reasons, "no shared resource axes")
@@ -98,11 +162,11 @@ func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath
 	if rec.Source.Tenant == "" || strings.EqualFold(rec.Source.Tenant, "UNMAPPED") || strings.HasPrefix(rec.Source.Tenant, "cluster-") {
 		reasons = append(reasons, fmt.Sprintf("untrusted or cluster tenant=%q", rec.Source.Tenant))
 	}
-	if rec.Source.TenantSource == "" || strings.EqualFold(rec.Source.TenantSource, "untrusted") || strings.EqualFold(rec.Source.AttributionConfidence, "low") {
-		reasons = append(reasons, fmt.Sprintf("untrusted provenance source=%q confidence=%q", rec.Source.TenantSource, rec.Source.AttributionConfidence))
+	if !strings.HasPrefix(rec.Source.TenantSource, "admin_namespace_map:") && !strings.HasPrefix(rec.Source.TenantSource, "namespace_label:") {
+		reasons = append(reasons, fmt.Sprintf("untrusted tenant_source=%q", rec.Source.TenantSource))
 	}
-	if !m.isWorkloadAllowlisted(rec.Source.PodName, rec.Source.ContainerName) {
-		reasons = append(reasons, fmt.Sprintf("workload pod=%q container=%q not in explicit disposable allowlist", rec.Source.PodName, rec.Source.ContainerName))
+	if strings.EqualFold(rec.Source.AttributionConfidence, "low") || rec.Source.AttributionConfidence == "" {
+		reasons = append(reasons, fmt.Sprintf("insufficient attribution_confidence=%q", rec.Source.AttributionConfidence))
 	}
 	if cgroupPath == "" || cgroupID == 0 {
 		reasons = append(reasons, "missing target cgroup path or inode")
@@ -113,8 +177,22 @@ func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath
 	if last, ok := m.lastAction[rec.Source.ContainerID]; ok && m.nowFn().Sub(last) < m.policy.Cooldown {
 		reasons = append(reasons, "containment cooldown active")
 	}
-	if m.policy.Mode == ModeBoundedEnforce && !m.policy.OperatorApproved {
-		reasons = append(reasons, "bounded_enforce requires explicit operator_approved=true")
+
+	if m.policy.Mode == ModeBoundedEnforce {
+		if !m.policy.OperatorApproved {
+			reasons = append(reasons, "bounded_enforce requires explicit operator_approved=true")
+		}
+		if m.policy.ApprovedAction != ActionCPUThrottle {
+			reasons = append(reasons, fmt.Sprintf("approved_action=%q does not authorize cpu_throttle", m.policy.ApprovedAction))
+		}
+		if m.idProvider == nil {
+			reasons = append(reasons, "mandatory runtime identity provider is nil")
+		}
+		if !m.matchesApprovedBinding(rec.Source, cgroupPath, cgroupID) {
+			reasons = append(reasons, "workload does not match immutable approved_workloads binding")
+		}
+	} else if !m.isWorkloadAllowlisted(rec.Source.PodName, rec.Source.ContainerName) && !m.matchesApprovedBinding(rec.Source, cgroupPath, cgroupID) {
+		reasons = append(reasons, fmt.Sprintf("workload pod=%q container=%q not in explicit disposable allowlist", rec.Source.PodName, rec.Source.ContainerName))
 	}
 
 	if len(reasons) > 0 {
@@ -142,11 +220,18 @@ func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath
 	return EligibilityDecision{Eligible: true}, plan
 }
 
-// Execute evaluates a correlation record, records rejections/dry-run plans, or applies bounded reversible throttling.
-func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string, cgroupID uint64) ContainmentRecord {
-	dec, plan := m.EvaluateAndPlan(rec, cgroupPath, cgroupID)
-
+// EvaluateAndPlan checks all mandatory safety prerequisites without mutating any cgroup.
+func (m *Manager) EvaluateAndPlan(rec *correlation.CorrelationRecord, cgroupPath string, cgroupID uint64) (EligibilityDecision, *ActionPlan) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.evaluateLocked(rec, cgroupPath, cgroupID)
+}
+
+// Execute atomically reserves the target container, persists durable intent before any mutation,
+// revalidates runtime identity, enforces reversible cpu.max, and fails closed on persistence errors.
+func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string, cgroupID uint64) ContainmentRecord {
+	m.mu.Lock()
+	dec, plan := m.evaluateLocked(rec, cgroupPath, cgroupID)
 	m.seq++
 	seq := m.seq
 	now := m.nowFn().UTC()
@@ -166,51 +251,85 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 		out.TargetNamespace = rec.Source.Namespace
 		out.TargetTenant = rec.Source.Tenant
 	}
-	m.mu.Unlock()
-
 	if !dec.Eligible || plan == nil {
 		out.Status = StatusRejected
 		out.Action = ActionDryRun
 		out.RejectionReasons = dec.Reasons
-		m.persist(out)
+		m.mu.Unlock()
+		_ = m.persist(out)
 		return out
+	}
+
+	// Atomic reservation before releasing lock so concurrent callers cannot race
+	reserved := out
+	reserved.Status = StatusIntentPending
+	m.active[plan.TargetContainerID] = &reserved
+	m.mu.Unlock()
+
+	releaseReservation := func() {
+		m.mu.Lock()
+		delete(m.active, plan.TargetContainerID)
+		m.mu.Unlock()
 	}
 
 	out.Action = plan.Action
 	out.ProposedCPUMax = plan.ProposedCPUMax
 
-	// Revalidate runtime identity before touching actuator
 	if m.idProvider != nil {
 		if err := m.idProvider.VerifyContainerIdentity(plan.TargetContainerID, plan.TargetCgroupPath, plan.TargetCgroupID); err != nil {
+			releaseReservation()
 			out.Status = StatusRejected
 			out.RejectionReasons = []string{"runtime identity revalidation failed: " + err.Error()}
-			m.persist(out)
+			_ = m.persist(out)
 			return out
 		}
 	}
 
-	// Capture original cgroup configuration snapshot even in dry-run (read-only)
 	if m.actuator != nil {
 		snap, err := m.actuator.Snapshot(plan.TargetCgroupPath, plan.TargetCgroupID)
 		if err != nil {
+			releaseReservation()
 			out.Status = StatusApplyFailed
 			out.Error = "snapshot failed: " + err.Error()
-			m.persist(out)
+			_ = m.persist(out)
 			return out
 		}
 		out.OriginalSnapshot = snap
+		// G4-005: Never relax an existing stricter CPU quota
+		if origQ, ok := parseCPUMaxQuota(snap.CPUMaxRaw); ok && origQ <= m.policy.CPUThrottleQuotaUSec {
+			releaseReservation()
+			out.Status = StatusRejected
+			out.RejectionReasons = []string{fmt.Sprintf("existing cpu.max quota (%d) is already <= proposed (%d); refusing to relax restriction", origQ, m.policy.CPUThrottleQuotaUSec)}
+			_ = m.persist(out)
+			return out
+		}
 	}
 
 	if plan.DryRun {
+		releaseReservation()
 		out.Status = StatusDryRunPlanned
-		m.persist(out)
+		_ = m.persist(out)
+		return out
+	}
+
+	// G4-006: Persist durable intent BEFORE mutating cgroup; abort if audit persistence fails
+	intentRec := out
+	intentRec.Status = StatusIntentPending
+	if err := m.persist(intentRec); err != nil {
+		releaseReservation()
+		m.mu.Lock()
+		m.persistInval = true
+		m.mu.Unlock()
+		out.Status = StatusApplyFailed
+		out.Error = "audit intent persistence failed: " + err.Error()
 		return out
 	}
 
 	if err := m.actuator.ApplyCPUMax(plan.TargetCgroupPath, plan.TargetCgroupID, plan.ProposedCPUMax); err != nil {
+		releaseReservation()
 		out.Status = StatusApplyFailed
 		out.Error = err.Error()
-		m.persist(out)
+		_ = m.persist(out)
 		return out
 	}
 
@@ -225,17 +344,21 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 	m.lastAction[plan.TargetContainerID] = now
 	m.mu.Unlock()
 
-	m.persist(out)
+	if err := m.persist(out); err != nil {
+		m.mu.Lock()
+		m.persistInval = true
+		m.mu.Unlock()
+	}
 	return out
 }
 
-// ExpireAndRollback rolls back any active containment whose TTL has elapsed.
+// ExpireAndRollback rolls back any active containment whose TTL has elapsed (or retries failed rollbacks).
 func (m *Manager) ExpireAndRollback() []ContainmentRecord {
 	m.mu.Lock()
 	now := m.nowFn().UTC()
 	var due []*ContainmentRecord
 	for _, r := range m.active {
-		if r.ExpiresAt != nil && !now.Before(*r.ExpiresAt) {
+		if r.Status == StatusRollbackFailed || (r.ExpiresAt != nil && !now.Before(*r.ExpiresAt)) {
 			due = append(due, r)
 		}
 	}
@@ -269,7 +392,6 @@ func (m *Manager) rollbackRecord(r *ContainmentRecord, reason string) Containmen
 	m.mu.Lock()
 	m.seq++
 	seq := m.seq
-	delete(m.active, r.TargetContainerID)
 	m.mu.Unlock()
 
 	rb := *r
@@ -280,28 +402,51 @@ func (m *Manager) rollbackRecord(r *ContainmentRecord, reason string) Containmen
 	rb.RollbackReason = reason
 
 	if m.actuator != nil {
+		// G4-003: Check for legitimate intervening configuration changes before restoring
+		if cur, err := m.actuator.ReadCPUMax(r.TargetCgroupPath, r.TargetCgroupID); err == nil && r.ProposedCPUMax != "" && cur != r.ProposedCPUMax {
+			m.mu.Lock()
+			delete(m.active, r.TargetContainerID)
+			m.mu.Unlock()
+			rb.Status = StatusRolledBack
+			rb.RollbackReason = "skipped_intervening_change"
+			rb.RestoredSnapshot = CgroupSnapshot{CgroupPath: r.TargetCgroupPath, CgroupID: r.TargetCgroupID, CPUMaxRaw: cur}
+			_ = m.persist(rb)
+			return rb
+		}
+
 		if err := m.actuator.Restore(r.OriginalSnapshot); err != nil {
+			// Preserve pending rollback state in m.active so retry/reconciliation can recover
 			rb.Status = StatusRollbackFailed
 			rb.Error = err.Error()
-			m.persist(rb)
+			m.mu.Lock()
+			cp := rb
+			m.active[r.TargetContainerID] = &cp
+			m.mu.Unlock()
+			_ = m.persist(rb)
 			return rb
 		}
 		if snap, err := m.actuator.Snapshot(r.TargetCgroupPath, r.TargetCgroupID); err == nil {
 			rb.RestoredSnapshot = snap
 		}
 	}
+
+	m.mu.Lock()
+	delete(m.active, r.TargetContainerID)
+	m.mu.Unlock()
+
 	rb.Status = StatusRolledBack
-	m.persist(rb)
+	_ = m.persist(rb)
 	return rb
 }
 
-func (m *Manager) persist(rec ContainmentRecord) {
+func (m *Manager) persist(rec ContainmentRecord) error {
 	m.mu.Lock()
 	m.history = append(m.history, rec)
 	m.mu.Unlock()
 	if m.sink != nil {
-		_ = m.sink.WriteContainmentAction(&rec)
+		return m.sink.WriteContainmentAction(&rec)
 	}
+	return nil
 }
 
 // History returns a copy of all recorded containment evaluations, actions, and rollbacks.
@@ -324,4 +469,44 @@ func (m *Manager) isWorkloadAllowlisted(podName, containerName string) bool {
 		}
 	}
 	return false
+}
+
+func (m *Manager) matchesApprovedBinding(ref correlation.WorkloadRef, cgPath string, cgID uint64) bool {
+	for _, b := range m.policy.ApprovedWorkloads {
+		if b.ContainerID == "" || b.ContainerID != ref.ContainerID {
+			continue
+		}
+		if b.Tenant != "" && b.Tenant != ref.Tenant {
+			continue
+		}
+		if b.PodUID != "" && b.PodUID != ref.PodUID {
+			continue
+		}
+		if b.Namespace != "" && b.Namespace != ref.Namespace {
+			continue
+		}
+		if b.NodeName != "" && b.NodeName != ref.NodeName {
+			continue
+		}
+		if b.CgroupPath != "" && b.CgroupPath != cgPath {
+			continue
+		}
+		if b.CgroupID != 0 && b.CgroupID != cgID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func parseCPUMaxQuota(raw string) (int64, bool) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 1 || fields[0] == "max" {
+		return 0, false
+	}
+	q, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || q <= 0 {
+		return 0, false
+	}
+	return q, true
 }

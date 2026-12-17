@@ -18,6 +18,7 @@ import (
 
 	"cg-smoke-test/internal/collector"
 	"cg-smoke-test/internal/container"
+	"cg-smoke-test/internal/containment"
 	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/export"
@@ -241,6 +242,8 @@ func main() {
 	resourcesLog := flag.String("resources-log", "", "Path to JSONL file for Gate G2 resource samples")
 	correlateEnabled := flag.Bool("correlate", false, "Enable Gate G3 read-only cross-tenant impact correlation engine")
 	correlationsLog := flag.String("correlations-log", "", "Path to JSONL file for Gate G3 correlation records")
+	containmentMode := flag.String("containment-mode", "audit", "Gate G4 containment mode ('audit' default or 'dry_run')")
+	containmentAllow := flag.String("containment-allow", "", "Comma-separated disposable workload prefixes for Gate G4 dry-run planning")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -454,6 +457,49 @@ func main() {
 			SharedBlockDevice:    cCfg.SharedBlockDevice,
 		}, corrSink)
 		exporter.SetCorrelationMetricsProvider(corrEngine)
+
+		// 9a-2. Wire Gate G4 Containment Manager (audit or dry_run only; never real enforcement without explicit approval)
+		var g4Mode containment.Mode = containment.ModeAudit
+		if *containmentMode == "dry_run" {
+			g4Mode = containment.ModeDryRun
+		}
+		var allowList []string
+		if *containmentAllow != "" {
+			for _, p := range strings.Split(*containmentAllow, ",") {
+				if t := strings.TrimSpace(p); t != "" {
+					allowList = append(allowList, t)
+				}
+			}
+		}
+		g4Mgr := containment.NewManager(containment.Policy{
+			Mode:                  g4Mode,
+			Enabled:               g4Mode == containment.ModeDryRun,
+			RunID:                 activePolicy.Resource.RunID,
+			AllowedWorkloads:      allowList,
+			MinImpactIndex:        0.50,
+			ActionTTL:             6 * time.Second,
+			CPUThrottleQuotaUSec:  10000,
+			CPUThrottlePeriodUSec: 100000,
+			CgroupRoot:            kCfg.CgroupRoot,
+		}, &containment.CgroupV2Actuator{CgroupRoot: kCfg.CgroupRoot}, nil, sqlCorrStore)
+
+		corrEngine.SetCorrelationObserver(func(rec correlation.CorrelationRecord) {
+			if rec.Classification != correlation.ClassPotentialResourceContention {
+				return
+			}
+			var cgPath string
+			var cgID uint64
+			if tp, ok := activeResolver.(resource.TargetProvider); ok {
+				for _, c := range tp.CanonicalContainers() {
+					if c.ID == rec.Source.ContainerID {
+						cgPath = c.CgroupPath
+						cgID = c.CgroupID
+						break
+					}
+				}
+			}
+			_ = g4Mgr.Execute(&rec, cgPath, cgID)
+		})
 
 		corrCtx, corrCancel := context.WithCancel(context.Background())
 		corrDone := make(chan struct{})

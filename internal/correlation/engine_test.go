@@ -102,8 +102,13 @@ func TestCorrelationLabelledScenariosAndNegativeControls(t *testing.T) {
 
 		if inBurst {
 			eng.IngestSampleDirect(makeSample("cid-src", "alpha-noisy", "worker1", "alpha-corp", ts, 0.40, 8*1024*1024, 18.0, 4.0))
-			eng.IngestSampleDirect(makeSample("cid-beta-vic", "beta-probe", "worker1", "beta-payments", ts, 0.05, 0, 12.0, 2.5))
-			eng.IngestSampleDirect(makeSample("cid-beta-w2", "beta-remote", "worker2", "beta-payments", ts, 0.05, 0, 10.0, 2.0))
+			if sec >= 1 {
+				eng.IngestSampleDirect(makeSample("cid-beta-vic", "beta-probe", "worker1", "beta-payments", ts, 0.05, 0, 12.0, 2.5))
+				eng.IngestSampleDirect(makeSample("cid-beta-w2", "beta-remote", "worker2", "beta-payments", ts, 0.05, 0, 10.0, 2.0))
+			} else {
+				eng.IngestSampleDirect(makeSample("cid-beta-vic", "beta-probe", "worker1", "beta-payments", ts, 0.05, 0, 0.0, 0.0))
+				eng.IngestSampleDirect(makeSample("cid-beta-w2", "beta-remote", "worker2", "beta-payments", ts, 0.05, 0, 0.0, 0.0))
+			}
 		} else {
 			eng.IngestSampleDirect(makeSample("cid-src", "alpha-noisy", "worker1", "alpha-corp", ts, 0.002, 0, 0.0, 0.0))
 			eng.IngestSampleDirect(makeSample("cid-beta-vic", "beta-probe", "worker1", "beta-payments", ts, 0.05, 0, 0.0, 0.0))
@@ -314,7 +319,11 @@ func TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow(t
 		ts := t0.Add(time.Duration(sec) * time.Second)
 		if sec >= 0 && sec <= 4 {
 			eng2.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.80, 0, 90.0, 0))
-			eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.12, 0, 30.0, 0))
+			if sec >= 1 {
+				eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.12, 0, 30.0, 0))
+			} else {
+				eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.15, 0, 10.0, 0))
+			}
 		} else {
 			eng2.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.03, 0, 4.0, 0))
 			eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.15, 0, 10.0, 0))
