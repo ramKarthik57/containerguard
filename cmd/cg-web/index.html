@@ -386,6 +386,32 @@
       </div>
     </div>
 
+    <!-- Section 4C: Gate G4 Reversible Containment & Dry-Run Decisions -->
+    <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
+      <div class="flex flex-col md:flex-row md:items-center justify-between pb-3 border-b border-slate-200 gap-2">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">Reversible Containment &amp; Dry-Run Decisions (Gate G4)</h3>
+          <p class="text-xs text-slate-500">Audit-only / dry-run plans linked to finalized correlation IDs. Live enforcement remains disabled by default.</p>
+        </div>
+      </div>
+      <div class="overflow-x-auto max-h-64 custom-scroll mt-3">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead class="text-[10px] uppercase text-slate-500 bg-slate-50 sticky top-0 border-b border-slate-200">
+            <tr>
+              <th class="pb-2.5 px-3">Action / Mode</th>
+              <th class="pb-2.5 px-3">Target Workload</th>
+              <th class="pb-2.5 px-3">Status</th>
+              <th class="pb-2.5 px-3">cpu.max (Orig &rarr; Proposed)</th>
+              <th class="pb-2.5 px-3">Correlation Ref</th>
+            </tr>
+          </thead>
+          <tbody id="containment-body" class="divide-y divide-slate-100 font-mono text-slate-700">
+            <tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">Awaiting containment evaluations...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Section 5: Bounded Allowlisted Evidence Explorer -->
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
@@ -409,6 +435,7 @@
           <button onclick="runPreset('k8s_tenants')" class="text-xs px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium transition">K8s Tenants</button>
           <button onclick="runPreset('resources')" class="text-xs px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium transition">Resources</button>
           <button onclick="runPreset('correlations')" class="text-xs px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-medium transition">Correlations</button>
+          <button onclick="runPreset('containment')" class="text-xs px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 font-medium transition">Containment</button>
           <button onclick="runPreset('summary')" class="text-xs px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition">Rule Summary</button>
         </div>
       </div>
@@ -936,6 +963,34 @@
       }
     }
 
+    async function fetchContainment() {
+      try {
+        const res = await fetch('/api/containment');
+        const data = await res.json();
+        const tbody = document.getElementById('containment-body');
+        if (!data.available) {
+          tbody.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">Containment table not present in current SQLite DB.</td></tr>';
+          return;
+        }
+        const rows = data.actions || [];
+        if (rows.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">No containment evaluations recorded in current run.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = rows.map(a => `
+          <tr class="hover:bg-slate-50 transition">
+            <td class="py-2.5 px-3">${escapeHtml(a.action)} <span class="text-[10px] text-slate-400">(${escapeHtml(a.mode)})</span></td>
+            <td class="py-2.5 px-3">${escapeHtml(a.target_pod || a.target_container_id?.substring(0,12))} <span class="text-[10px] text-indigo-700">${escapeHtml(a.target_tenant)}</span></td>
+            <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border bg-slate-100 text-slate-700 border-slate-200">${escapeHtml(a.status)}</span></td>
+            <td class="py-2.5 px-3">${escapeHtml(a.original_snapshot?.cpu_max_raw || '-')} &rarr; ${escapeHtml(a.proposed_cpu_max || '-')}</td>
+            <td class="py-2.5 px-3 text-[10px]">${escapeHtml(a.correlation_id)}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        console.error("fetchContainment error", e);
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       setupSSE();
       fetchEvents();
@@ -943,12 +998,14 @@
       fetchMitigations();
       fetchResources();
       fetchCorrelations();
+      fetchContainment();
       fetchStatus();
       setInterval(fetchEvents, 3000);
       setInterval(fetchAlerts, 3000);
       setInterval(fetchMitigations, 3000);
       setInterval(fetchResources, 3000);
       setInterval(fetchCorrelations, 3000);
+      setInterval(fetchContainment, 3000);
     });
   </script>
 </body>
