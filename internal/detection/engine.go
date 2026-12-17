@@ -54,14 +54,14 @@ func NewEngine(tracker *lineage.LineageTracker) *Engine {
 	e := &Engine{
 		tracker: tracker,
 	}
-	// Register full Phase I + Phase II rule suite
-	e.RegisterRule(&ContainerEscapeRule{})
-	e.RegisterRule(&WritableDirExecutionRule{})
-	e.RegisterRule(&ContainerShellRule{})
-	e.RegisterRule(&SetuidExecutionRule{})
-	e.RegisterRule(&FilelessExecutionRule{})
-	e.RegisterRule(&ReconnaissanceRule{})
-	e.RegisterRule(&DefenseEvasionRule{})
+	// Register full Phase I + Phase II rule suite with default container-only scope
+	e.RegisterRule(&ContainerEscapeRule{ContainerOnly: true})
+	e.RegisterRule(&WritableDirExecutionRule{ContainerOnly: true})
+	e.RegisterRule(&ContainerShellRule{ContainerOnly: true})
+	e.RegisterRule(&SetuidExecutionRule{ContainerOnly: true, RequireSetuid: true})
+	e.RegisterRule(&FilelessExecutionRule{ContainerOnly: true, RequireEmptyPath: true})
+	e.RegisterRule(&ReconnaissanceRule{ContainerOnly: true})
+	e.RegisterRule(&DefenseEvasionRule{ContainerOnly: true})
 	return e
 }
 
@@ -79,9 +79,56 @@ func (e *Engine) SetRules(rules []Rule) {
 	e.rules = rules
 }
 
+// RulesCount returns the number of active rules (useful for testing reloads).
+func (e *Engine) RulesCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.rules)
+}
+
+func parseSeverity(custom string, fallback Severity) Severity {
+	switch strings.ToUpper(custom) {
+	case "CRITICAL":
+		return SeverityCritical
+	case "HIGH":
+		return SeverityHigh
+	case "MEDIUM":
+		return SeverityMedium
+	case "LOW":
+		return SeverityLow
+	default:
+		return fallback
+	}
+}
+
+func matchesScope(event *telemetry.SecurityEvent, containerOnly bool) bool {
+	if event == nil {
+		return false
+	}
+	if containerOnly {
+		return event.State == telemetry.AttributionResolved
+	}
+	return true
+}
+
+func matchBinary(event *telemetry.SecurityEvent, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if strings.HasPrefix(pattern, "/") {
+		return event.Filename == pattern
+	}
+	return event.Filename == pattern || strings.HasSuffix(event.Filename, "/"+pattern) || event.Comm == pattern
+}
+
 // ConfigureFromPolicy updates the rule set based on dynamic policy definitions.
+// An explicit empty rules list clears all active rules.
 func (e *Engine) ConfigureFromPolicy(cfg *policy.Config) {
-	if cfg == nil || len(cfg.Rules) == 0 {
+	if cfg == nil {
+		return
+	}
+	if len(cfg.Rules) == 0 {
+		e.SetRules(nil)
 		return
 	}
 
@@ -93,42 +140,80 @@ func (e *Engine) ConfigureFromPolicy(cfg *policy.Config) {
 		switch rd.ID {
 		case "CG-RULE-001":
 			newRules = append(newRules, &ContainerEscapeRule{
-				CustomAction: rd.MitigationAction,
-				CustomMitre:  rd.MitreAttack,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
+				CustomBinaries:   rd.Conditions.MatchBinaries,
 			})
 		case "CG-RULE-002":
 			newRules = append(newRules, &WritableDirExecutionRule{
-				CustomAction: rd.MitigationAction,
-				CustomMitre:  rd.MitreAttack,
-				CustomPaths:  rd.Conditions.PathPrefixes,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
+				CustomPaths:      rd.Conditions.PathPrefixes,
 			})
 		case "CG-RULE-003":
 			newRules = append(newRules, &ContainerShellRule{
-				CustomAction: rd.MitigationAction,
-				CustomMitre:  rd.MitreAttack,
-				CustomShells: rd.Conditions.MatchBinaries,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
+				CustomShells:     rd.Conditions.MatchBinaries,
 			})
 		case "CG-RULE-004":
 			newRules = append(newRules, &SetuidExecutionRule{
-				CustomAction: rd.MitigationAction,
-				CustomMitre:  rd.MitreAttack,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				RequireSetuid:    rd.Conditions.RequireSetuidFlag,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
 			})
 		case "CG-RULE-005":
 			newRules = append(newRules, &FilelessExecutionRule{
-				CustomAction: rd.MitigationAction,
-				CustomMitre:  rd.MitreAttack,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				RequireEmptyPath: rd.Conditions.RequireEmptyPathFlag,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
 			})
 		case "CG-RULE-006":
 			newRules = append(newRules, &ReconnaissanceRule{
-				CustomAction:   rd.MitigationAction,
-				CustomMitre:    rd.MitreAttack,
-				CustomBinaries: rd.Conditions.MatchBinaries,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
+				CustomBinaries:   rd.Conditions.MatchBinaries,
 			})
 		case "CG-RULE-007":
 			newRules = append(newRules, &DefenseEvasionRule{
-				CustomAction:   rd.MitigationAction,
-				CustomMitre:    rd.MitreAttack,
-				CustomBinaries: rd.Conditions.MatchBinaries,
+				PolicyConfigured: true,
+				ContainerOnly:    rd.Conditions.ContainerOnly,
+				CustomTitle:      rd.Name,
+				CustomDesc:       rd.Description,
+				CustomSeverity:   rd.Severity,
+				CustomAction:     rd.MitigationAction,
+				CustomMitre:      rd.MitreAttack,
+				CustomBinaries:   rd.Conditions.MatchBinaries,
 			})
 		default:
 			// Generic custom declarative rule
@@ -141,6 +226,9 @@ func (e *Engine) ConfigureFromPolicy(cfg *policy.Config) {
 
 // Evaluate evaluates all active rules against an event.
 func (e *Engine) Evaluate(event *telemetry.SecurityEvent) []*Alert {
+	if event == nil {
+		return nil
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -158,23 +246,38 @@ func (e *Engine) Evaluate(event *telemetry.SecurityEvent) []*Alert {
 // =========================================================================
 
 type ContainerEscapeRule struct {
-	CustomAction string
-	CustomMitre  []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
+	CustomBinaries   []string
 }
 
 func (r *ContainerEscapeRule) ID() string   { return "CG-RULE-001" }
 func (r *ContainerEscapeRule) Name() string { return "Privileged Container Breakout Utility Executed" }
 
 func (r *ContainerEscapeRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved && event.State != telemetry.AttributionPending {
+	containerOnly := r.ContainerOnly
+	if !r.PolicyConfigured {
+		containerOnly = true
+	}
+	if !matchesScope(event, containerOnly) {
 		return nil
 	}
 
-	exec := event.Filename
 	suspicious := []string{"nsenter", "unshare", "capsh", "chroot", "modprobe", "insmod"}
+	if r.PolicyConfigured {
+		if len(r.CustomBinaries) == 0 {
+			return nil
+		}
+		suspicious = r.CustomBinaries
+	}
 
 	for _, s := range suspicious {
-		if strings.HasSuffix(exec, "/"+s) || exec == s {
+		if matchBinary(event, s) {
 			chain := ""
 			if tracker != nil {
 				node, _ := tracker.GetProcess(event.Key)
@@ -192,13 +295,21 @@ func (r *ContainerEscapeRule) Evaluate(event *telemetry.SecurityEvent, tracker *
 			if len(r.CustomMitre) > 0 {
 				mitre = r.CustomMitre
 			}
+			title := r.Name()
+			if r.CustomTitle != "" {
+				title = r.CustomTitle
+			}
+			desc := fmt.Sprintf("Process executed breakout utility '%s' associated with namespace manipulation or privilege escalation", s)
+			if r.CustomDesc != "" {
+				desc = r.CustomDesc
+			}
 
 			return &Alert{
 				ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 				RuleID:           r.ID(),
-				Title:            r.Name(),
-				Description:      fmt.Sprintf("Process executed breakout utility '%s' associated with namespace manipulation or privilege escalation", s),
-				Severity:         SeverityCritical,
+				Title:            title,
+				Description:      desc,
+				Severity:         parseSeverity(r.CustomSeverity, SeverityCritical),
 				MitigationAction: action,
 				MitreTechniques:  mitre,
 				Timestamp:        event.CapturedAt,
@@ -215,22 +326,34 @@ func (r *ContainerEscapeRule) Evaluate(event *telemetry.SecurityEvent, tracker *
 // =========================================================================
 
 type WritableDirExecutionRule struct {
-	CustomAction string
-	CustomMitre  []string
-	CustomPaths  []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
+	CustomPaths      []string
 }
 
 func (r *WritableDirExecutionRule) ID() string   { return "CG-RULE-002" }
 func (r *WritableDirExecutionRule) Name() string { return "Execution From Writable Directory" }
 
 func (r *WritableDirExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved {
+	containerOnly := r.ContainerOnly
+	if !r.PolicyConfigured {
+		containerOnly = true
+	}
+	if !matchesScope(event, containerOnly) {
 		return nil
 	}
 
 	exec := event.Filename
 	writableDirs := []string{"/tmp/", "/dev/shm/", "/var/tmp/", "/run/"}
-	if len(r.CustomPaths) > 0 {
+	if r.PolicyConfigured {
+		if len(r.CustomPaths) == 0 {
+			return nil
+		}
 		writableDirs = r.CustomPaths
 	}
 
@@ -244,13 +367,21 @@ func (r *WritableDirExecutionRule) Evaluate(event *telemetry.SecurityEvent, trac
 			if len(r.CustomMitre) > 0 {
 				mitre = r.CustomMitre
 			}
+			title := r.Name()
+			if r.CustomTitle != "" {
+				title = r.CustomTitle
+			}
+			desc := fmt.Sprintf("Executable launched from writable memory/temp mount '%s'", exec)
+			if r.CustomDesc != "" {
+				desc = r.CustomDesc
+			}
 
 			return &Alert{
 				ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 				RuleID:           r.ID(),
-				Title:            r.Name(),
-				Description:      fmt.Sprintf("Executable launched from writable memory/temp mount '%s'", exec),
-				Severity:         SeverityHigh,
+				Title:            title,
+				Description:      desc,
+				Severity:         parseSeverity(r.CustomSeverity, SeverityHigh),
 				MitigationAction: action,
 				MitreTechniques:  mitre,
 				Timestamp:        event.CapturedAt,
@@ -266,9 +397,14 @@ func (r *WritableDirExecutionRule) Evaluate(event *telemetry.SecurityEvent, trac
 // =========================================================================
 
 type ContainerShellRule struct {
-	CustomAction string
-	CustomMitre  []string
-	CustomShells []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
+	CustomShells     []string
 }
 
 type InteractiveShellRule = ContainerShellRule
@@ -277,18 +413,24 @@ func (r *ContainerShellRule) ID() string   { return "CG-RULE-003" }
 func (r *ContainerShellRule) Name() string { return "Interactive Container Shell Ingress" }
 
 func (r *ContainerShellRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved {
+	containerOnly := r.ContainerOnly
+	if !r.PolicyConfigured {
+		containerOnly = true
+	}
+	if !matchesScope(event, containerOnly) {
 		return nil
 	}
 
-	exec := event.Filename
 	shells := []string{"/bin/sh", "/bin/bash", "/bin/dash", "/bin/ash", "/bin/zsh"}
-	if len(r.CustomShells) > 0 {
+	if r.PolicyConfigured {
+		if len(r.CustomShells) == 0 {
+			return nil
+		}
 		shells = r.CustomShells
 	}
 
 	for _, s := range shells {
-		if exec == s || strings.HasSuffix(exec, "/"+s) {
+		if matchBinary(event, s) {
 			action := "alert"
 			if r.CustomAction != "" {
 				action = r.CustomAction
@@ -297,13 +439,21 @@ func (r *ContainerShellRule) Evaluate(event *telemetry.SecurityEvent, tracker *l
 			if len(r.CustomMitre) > 0 {
 				mitre = r.CustomMitre
 			}
+			title := "Shell Binary Executed Inside Container"
+			if r.CustomTitle != "" {
+				title = r.CustomTitle
+			}
+			desc := fmt.Sprintf("Shell binary '%s' executed in container %s", s, event.ContainerName)
+			if r.CustomDesc != "" {
+				desc = r.CustomDesc
+			}
 
 			return &Alert{
 				ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 				RuleID:           r.ID(),
-				Title:            "Shell Binary Executed Inside Container",
-				Description:      fmt.Sprintf("Shell binary '%s' executed in container %s", s, event.ContainerName),
-				Severity:         SeverityMedium,
+				Title:            title,
+				Description:      desc,
+				Severity:         parseSeverity(r.CustomSeverity, SeverityMedium),
 				MitigationAction: action,
 				MitreTechniques:  mitre,
 				Timestamp:        event.CapturedAt,
@@ -319,19 +469,31 @@ func (r *ContainerShellRule) Evaluate(event *telemetry.SecurityEvent, tracker *l
 // =========================================================================
 
 type SetuidExecutionRule struct {
-	CustomAction string
-	CustomMitre  []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	RequireSetuid    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
 }
 
 func (r *SetuidExecutionRule) ID() string   { return "CG-RULE-004" }
 func (r *SetuidExecutionRule) Name() string { return "Setuid Privilege Escalation Execution" }
 
 func (r *SetuidExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved {
+	containerOnly := r.ContainerOnly
+	requireSetuid := r.RequireSetuid
+	if !r.PolicyConfigured {
+		containerOnly = true
+		requireSetuid = true
+	}
+	if !matchesScope(event, containerOnly) || !requireSetuid {
 		return nil
 	}
 
-	// Flag SetuidExec or EUID != UID
+	// Flag SetuidExec or EUID != UID (elevated to root)
 	isSetuid := event.SetuidExec || (event.Raw.Flags&(1<<9) != 0) || (event.EUID != event.UID && event.EUID == 0)
 	if !isSetuid {
 		return nil
@@ -345,13 +507,21 @@ func (r *SetuidExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker *
 	if len(r.CustomMitre) > 0 {
 		mitre = r.CustomMitre
 	}
+	title := r.Name()
+	if r.CustomTitle != "" {
+		title = r.CustomTitle
+	}
+	desc := fmt.Sprintf("Process executed with elevated effective credentials (UID: %d -> EUID: %d)", event.UID, event.EUID)
+	if r.CustomDesc != "" {
+		desc = r.CustomDesc
+	}
 
 	return &Alert{
 		ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 		RuleID:           r.ID(),
-		Title:            r.Name(),
-		Description:      fmt.Sprintf("Process executed with elevated effective credentials (UID: %d -> EUID: %d)", event.UID, event.EUID),
-		Severity:         SeverityCritical,
+		Title:            title,
+		Description:      desc,
+		Severity:         parseSeverity(r.CustomSeverity, SeverityCritical),
 		MitigationAction: action,
 		MitreTechniques:  mitre,
 		Timestamp:        event.CapturedAt,
@@ -364,15 +534,27 @@ func (r *SetuidExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker *
 // =========================================================================
 
 type FilelessExecutionRule struct {
-	CustomAction string
-	CustomMitre  []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	RequireEmptyPath bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
 }
 
 func (r *FilelessExecutionRule) ID() string   { return "CG-RULE-005" }
 func (r *FilelessExecutionRule) Name() string { return "Fileless In-Memory Execution" }
 
 func (r *FilelessExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved && event.State != telemetry.AttributionPending {
+	containerOnly := r.ContainerOnly
+	requireEmptyPath := r.RequireEmptyPath
+	if !r.PolicyConfigured {
+		containerOnly = true
+		requireEmptyPath = true
+	}
+	if !matchesScope(event, containerOnly) || !requireEmptyPath {
 		return nil
 	}
 
@@ -390,13 +572,21 @@ func (r *FilelessExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker
 	if len(r.CustomMitre) > 0 {
 		mitre = r.CustomMitre
 	}
+	title := r.Name()
+	if r.CustomTitle != "" {
+		title = r.CustomTitle
+	}
+	desc := fmt.Sprintf("Execution invoked fileless via execveat with AT_EMPTY_PATH (dfd: %d, binary: %s)", event.Dfd, event.Filename)
+	if r.CustomDesc != "" {
+		desc = r.CustomDesc
+	}
 
 	return &Alert{
 		ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 		RuleID:           r.ID(),
-		Title:            r.Name(),
-		Description:      fmt.Sprintf("Execution invoked fileless via execveat with AT_EMPTY_PATH (dfd: %d, binary: %s)", event.Dfd, event.Filename),
-		Severity:         SeverityHigh,
+		Title:            title,
+		Description:      desc,
+		Severity:         parseSeverity(r.CustomSeverity, SeverityHigh),
 		MitigationAction: action,
 		MitreTechniques:  mitre,
 		Timestamp:        event.CapturedAt,
@@ -409,27 +599,38 @@ func (r *FilelessExecutionRule) Evaluate(event *telemetry.SecurityEvent, tracker
 // =========================================================================
 
 type ReconnaissanceRule struct {
-	CustomAction   string
-	CustomMitre    []string
-	CustomBinaries []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
+	CustomBinaries   []string
 }
 
 func (r *ReconnaissanceRule) ID() string   { return "CG-RULE-006" }
 func (r *ReconnaissanceRule) Name() string { return "Reconnaissance & Discovery Utilities" }
 
 func (r *ReconnaissanceRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved {
+	containerOnly := r.ContainerOnly
+	if !r.PolicyConfigured {
+		containerOnly = true
+	}
+	if !matchesScope(event, containerOnly) {
 		return nil
 	}
 
-	exec := event.Filename
 	reconBinaries := []string{"nmap", "tcpdump", "arp-scan", "masscan", "zmap"}
-	if len(r.CustomBinaries) > 0 {
+	if r.PolicyConfigured {
+		if len(r.CustomBinaries) == 0 {
+			return nil
+		}
 		reconBinaries = r.CustomBinaries
 	}
 
 	for _, b := range reconBinaries {
-		if strings.HasSuffix(exec, "/"+b) || exec == b || event.Comm == b {
+		if matchBinary(event, b) {
 			action := "alert"
 			if r.CustomAction != "" {
 				action = r.CustomAction
@@ -438,13 +639,21 @@ func (r *ReconnaissanceRule) Evaluate(event *telemetry.SecurityEvent, tracker *l
 			if len(r.CustomMitre) > 0 {
 				mitre = r.CustomMitre
 			}
+			title := r.Name()
+			if r.CustomTitle != "" {
+				title = r.CustomTitle
+			}
+			desc := fmt.Sprintf("Network reconnaissance / system discovery binary '%s' invoked in container %s", b, event.ContainerName)
+			if r.CustomDesc != "" {
+				desc = r.CustomDesc
+			}
 
 			return &Alert{
 				ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 				RuleID:           r.ID(),
-				Title:            r.Name(),
-				Description:      fmt.Sprintf("Network reconnaissance / system discovery binary '%s' invoked in container %s", b, event.ContainerName),
-				Severity:         SeverityMedium,
+				Title:            title,
+				Description:      desc,
+				Severity:         parseSeverity(r.CustomSeverity, SeverityMedium),
 				MitigationAction: action,
 				MitreTechniques:  mitre,
 				Timestamp:        event.CapturedAt,
@@ -460,27 +669,38 @@ func (r *ReconnaissanceRule) Evaluate(event *telemetry.SecurityEvent, tracker *l
 // =========================================================================
 
 type DefenseEvasionRule struct {
-	CustomAction   string
-	CustomMitre    []string
-	CustomBinaries []string
+	PolicyConfigured bool
+	ContainerOnly    bool
+	CustomTitle      string
+	CustomDesc       string
+	CustomSeverity   string
+	CustomAction     string
+	CustomMitre      []string
+	CustomBinaries   []string
 }
 
 func (r *DefenseEvasionRule) ID() string   { return "CG-RULE-007" }
 func (r *DefenseEvasionRule) Name() string { return "Defense Evasion & History Tampering" }
 
 func (r *DefenseEvasionRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if event.State != telemetry.AttributionResolved {
+	containerOnly := r.ContainerOnly
+	if !r.PolicyConfigured {
+		containerOnly = true
+	}
+	if !matchesScope(event, containerOnly) {
 		return nil
 	}
 
-	exec := event.Filename
 	evasionBinaries := []string{"shred", "wipefs", "srm"}
-	if len(r.CustomBinaries) > 0 {
+	if r.PolicyConfigured {
+		if len(r.CustomBinaries) == 0 {
+			return nil
+		}
 		evasionBinaries = r.CustomBinaries
 	}
 
 	for _, b := range evasionBinaries {
-		if strings.HasSuffix(exec, "/"+b) || exec == b || event.Comm == b {
+		if matchBinary(event, b) {
 			action := "alert"
 			if r.CustomAction != "" {
 				action = r.CustomAction
@@ -489,13 +709,21 @@ func (r *DefenseEvasionRule) Evaluate(event *telemetry.SecurityEvent, tracker *l
 			if len(r.CustomMitre) > 0 {
 				mitre = r.CustomMitre
 			}
+			title := r.Name()
+			if r.CustomTitle != "" {
+				title = r.CustomTitle
+			}
+			desc := fmt.Sprintf("Potential defense evasion / anti-forensics tool '%s' invoked in container %s", b, event.ContainerName)
+			if r.CustomDesc != "" {
+				desc = r.CustomDesc
+			}
 
 			return &Alert{
 				ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.ID()),
 				RuleID:           r.ID(),
-				Title:            r.Name(),
-				Description:      fmt.Sprintf("Potential defense evasion / anti-forensics tool '%s' invoked in container %s", b, event.ContainerName),
-				Severity:         SeverityHigh,
+				Title:            title,
+				Description:      desc,
+				Severity:         parseSeverity(r.CustomSeverity, SeverityHigh),
 				MitigationAction: action,
 				MitreTechniques:  mitre,
 				Timestamp:        event.CapturedAt,
@@ -522,10 +750,8 @@ func (r *DynamicRule) ID() string   { return r.def.ID }
 func (r *DynamicRule) Name() string { return r.def.Name }
 
 func (r *DynamicRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.LineageTracker) *Alert {
-	if r.def.Conditions.ContainerOnly {
-		if event.State != telemetry.AttributionResolved && event.State != telemetry.AttributionPending {
-			return nil
-		}
+	if !matchesScope(event, r.def.Conditions.ContainerOnly) {
+		return nil
 	}
 
 	for _, p := range r.def.Conditions.PathPrefixes {
@@ -535,12 +761,12 @@ func (r *DynamicRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.
 	}
 
 	for _, b := range r.def.Conditions.MatchBinaries {
-		if strings.HasSuffix(event.Filename, "/"+b) || event.Filename == b || event.Comm == b {
+		if matchBinary(event, b) {
 			return r.buildAlert(event)
 		}
 	}
 
-	if r.def.Conditions.RequireSetuidFlag && (event.SetuidExec || event.Raw.Flags&(1<<9) != 0 || event.EUID != event.UID) {
+	if r.def.Conditions.RequireSetuidFlag && (event.SetuidExec || event.Raw.Flags&(1<<9) != 0 || (event.EUID != event.UID && event.EUID == 0)) {
 		return r.buildAlert(event)
 	}
 
@@ -552,22 +778,12 @@ func (r *DynamicRule) Evaluate(event *telemetry.SecurityEvent, tracker *lineage.
 }
 
 func (r *DynamicRule) buildAlert(event *telemetry.SecurityEvent) *Alert {
-	sev := SeverityMedium
-	switch strings.ToUpper(r.def.Severity) {
-	case "CRITICAL":
-		sev = SeverityCritical
-	case "HIGH":
-		sev = SeverityHigh
-	case "LOW":
-		sev = SeverityLow
-	}
-
 	return &Alert{
 		ID:               fmt.Sprintf("ALERT-%d-%s", event.SeqNum, r.def.ID),
 		RuleID:           r.def.ID,
 		Title:            r.def.Name,
 		Description:      r.def.Description,
-		Severity:         sev,
+		Severity:         parseSeverity(r.def.Severity, SeverityMedium),
 		MitigationAction: r.def.MitigationAction,
 		MitreTechniques:  r.def.MitreAttack,
 		Timestamp:        event.CapturedAt,

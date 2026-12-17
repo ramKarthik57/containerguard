@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,10 +22,12 @@ type DaemonConfig struct {
 
 // MitigationConfig defines active response parameters.
 type MitigationConfig struct {
-	Enabled       bool          `yaml:"enabled"`
-	Mode          string        `yaml:"mode"`           // "audit" or "enforce"
-	DefaultAction string        `yaml:"default_action"` // "alert", "kill", "freeze", "quarantine"
-	Cooldown      time.Duration `yaml:"cooldown"`
+	Enabled                   bool          `yaml:"enabled"`
+	Mode                      string        `yaml:"mode"`           // "audit" or "enforce"
+	DefaultAction             string        `yaml:"default_action"` // "alert", "kill", "freeze", "quarantine"
+	Cooldown                  time.Duration `yaml:"cooldown"`
+	AllowCgroupKillEscalation bool          `yaml:"allow_cgroup_kill_escalation"` // explicit opt-in required for cgroup.kill escalation
+	AllowedTargets            []string      `yaml:"allowed_targets"`              // explicit allowlist of container names/IDs
 }
 
 // JSONLExportConfig defines paths for JSON lines storage.
@@ -103,10 +106,12 @@ func DefaultConfig() *Config {
 			LogLevel:        "info",
 		},
 		Mitigation: MitigationConfig{
-			Enabled:       true,
-			Mode:          "audit",
-			DefaultAction: "alert",
-			Cooldown:      5 * time.Second,
+			Enabled:                   true,
+			Mode:                      "audit",
+			DefaultAction:             "alert",
+			Cooldown:                  5 * time.Second,
+			AllowCgroupKillEscalation: false,
+			AllowedTargets:            nil,
 		},
 		Export: ExportConfig{
 			JSONL: JSONLExportConfig{
@@ -180,20 +185,88 @@ func LoadFile(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// ValidateAction verifies that a mitigation action string is a supported enum value.
+func ValidateAction(action string) error {
+	switch action {
+	case "alert", "kill", "freeze", "quarantine":
+		return nil
+	default:
+		return fmt.Errorf("invalid mitigation action %q: must be alert, kill, freeze, or quarantine", action)
+	}
+}
+
 // Validate checks for structural and semantic validity.
 func Validate(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("configuration cannot be nil")
+	}
 	if cfg.Daemon.RingbufSizeKB <= 0 {
 		return fmt.Errorf("daemon.ringbuf_size_kb must be positive")
 	}
 	if cfg.Daemon.PendingTTL <= 0 {
 		return fmt.Errorf("daemon.pending_ttl must be positive")
 	}
+	if cfg.Daemon.MetricsInterval <= 0 {
+		return fmt.Errorf("daemon.metrics_interval must be positive")
+	}
+
+	switch cfg.Mitigation.Mode {
+	case "audit", "enforce":
+	default:
+		return fmt.Errorf("mitigation.mode %q invalid: must be 'audit' or 'enforce'", cfg.Mitigation.Mode)
+	}
+
+	if err := ValidateAction(cfg.Mitigation.DefaultAction); err != nil {
+		return fmt.Errorf("mitigation.default_action: %w", err)
+	}
+	if cfg.Mitigation.Cooldown < 0 {
+		return fmt.Errorf("mitigation.cooldown cannot be negative")
+	}
+
+	if cfg.Mitigation.Mode == "enforce" && cfg.Mitigation.Enabled {
+		if len(cfg.Mitigation.AllowedTargets) == 0 {
+			return fmt.Errorf("mitigation.mode 'enforce' requires non-empty mitigation.allowed_targets explicit opt-in")
+		}
+		for i, target := range cfg.Mitigation.AllowedTargets {
+			trimmed := strings.TrimSpace(target)
+			if trimmed == "" || strings.EqualFold(trimmed, "host") || trimmed == "*" {
+				return fmt.Errorf("mitigation.allowed_targets[%d] %q is unsafe or empty", i, target)
+			}
+		}
+	}
+
+	seenIDs := make(map[string]bool, len(cfg.Rules))
 	for i, r := range cfg.Rules {
 		if r.ID == "" {
 			return fmt.Errorf("rule[%d] missing ID", i)
 		}
-		if r.Severity == "" {
+		if seenIDs[r.ID] {
+			return fmt.Errorf("duplicate rule ID %q", r.ID)
+		}
+		seenIDs[r.ID] = true
+
+		switch r.Severity {
+		case "LOW", "MEDIUM", "HIGH", "CRITICAL":
+		case "":
 			return fmt.Errorf("rule[%s] missing severity", r.ID)
+		default:
+			return fmt.Errorf("rule[%s] invalid severity %q: must be LOW, MEDIUM, HIGH, or CRITICAL", r.ID, r.Severity)
+		}
+
+		if r.MitigationAction != "" {
+			if err := ValidateAction(r.MitigationAction); err != nil {
+				return fmt.Errorf("rule[%s]: %w", r.ID, err)
+			}
+		}
+
+		if r.Enabled {
+			hasCondition := len(r.Conditions.MatchBinaries) > 0 ||
+				len(r.Conditions.PathPrefixes) > 0 ||
+				r.Conditions.RequireSetuidFlag ||
+				r.Conditions.RequireEmptyPathFlag
+			if !hasCondition {
+				return fmt.Errorf("enabled rule[%s] must specify at least one condition", r.ID)
+			}
 		}
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,18 +27,22 @@ type MetricsProvider interface {
 
 // MultiSinkExporter coordinates writing to JSONL files, Prometheus metrics, and webhooks.
 type MultiSinkExporter struct {
-	mu           sync.Mutex
-	cfg          policy.ExportConfig
-	metricsProv  MetricsProvider
-	eventsFile   *os.File
-	alertsFile   *os.File
-	mitigFile    *os.File
-	sqliteStore  *storage.SQLiteStorage
-	promServer   *http.Server
-	httpClient   *http.Client
-	alertCounts  map[string]*atomic.Uint64 // "rule_id:severity" -> count
-	mitigCounts  map[string]*atomic.Uint64 // "action:success" -> count
-	activeClosed bool
+	mu                   sync.Mutex
+	cfg                  policy.ExportConfig
+	metricsProv          MetricsProvider
+	accounting           *telemetry.TelemetryAccounting
+	eventsFile           *os.File
+	alertsFile           *os.File
+	mitigFile            *os.File
+	sqliteStore          *storage.SQLiteStorage
+	promServer           *http.Server
+	httpClient           *http.Client
+	alertCounts          map[string]*atomic.Uint64 // "rule_id:severity" -> count
+	mitigCounts          map[string]*atomic.Uint64 // "action:success" -> count
+	persistenceAttempted atomic.Uint64
+	persistenceSucceeded atomic.Uint64
+	persistenceFailed    atomic.Uint64
+	activeClosed         bool
 }
 
 // NewMultiSinkExporter initializes all export channels.
@@ -51,48 +56,98 @@ func NewMultiSinkExporter(cfg policy.ExportConfig, prov MetricsProvider) (*Multi
 		alertCounts: make(map[string]*atomic.Uint64),
 		mitigCounts: make(map[string]*atomic.Uint64),
 	}
+	if acc, ok := prov.(*telemetry.TelemetryAccounting); ok {
+		e.accounting = acc
+	}
 
 	// 1. Initialize JSONL files if paths configured
 	if cfg.JSONL.EventsLog != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.JSONL.EventsLog), 0755); err == nil || filepath.Dir(cfg.JSONL.EventsLog) == "." {
-			f, err := os.OpenFile(cfg.JSONL.EventsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-			if err != nil {
-				return nil, fmt.Errorf("opening events log: %w", err)
+		dir := filepath.Dir(cfg.JSONL.EventsLog)
+		if dir != "." {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return nil, fmt.Errorf("creating events log directory: %w", err)
 			}
-			e.eventsFile = f
 		}
+		f, err := os.OpenFile(cfg.JSONL.EventsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return nil, fmt.Errorf("opening events log: %w", err)
+		}
+		e.eventsFile = f
 	}
 
 	if cfg.JSONL.AlertsLog != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.JSONL.AlertsLog), 0755); err == nil || filepath.Dir(cfg.JSONL.AlertsLog) == "." {
-			f, err := os.OpenFile(cfg.JSONL.AlertsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-			if err != nil {
-				return nil, fmt.Errorf("opening alerts log: %w", err)
+		dir := filepath.Dir(cfg.JSONL.AlertsLog)
+		if dir != "." {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				_ = e.Close()
+				return nil, fmt.Errorf("creating alerts log directory: %w", err)
 			}
-			e.alertsFile = f
 		}
+		f, err := os.OpenFile(cfg.JSONL.AlertsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			_ = e.Close()
+			return nil, fmt.Errorf("opening alerts log: %w", err)
+		}
+		e.alertsFile = f
 	}
 
 	if cfg.JSONL.MitigationsLog != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.JSONL.MitigationsLog), 0755); err == nil || filepath.Dir(cfg.JSONL.MitigationsLog) == "." {
-			f, err := os.OpenFile(cfg.JSONL.MitigationsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-			if err != nil {
-				return nil, fmt.Errorf("opening mitigations log: %w", err)
+		dir := filepath.Dir(cfg.JSONL.MitigationsLog)
+		if dir != "." {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				_ = e.Close()
+				return nil, fmt.Errorf("creating mitigations log directory: %w", err)
 			}
-			e.mitigFile = f
 		}
+		f, err := os.OpenFile(cfg.JSONL.MitigationsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			_ = e.Close()
+			return nil, fmt.Errorf("opening mitigations log: %w", err)
+		}
+		e.mitigFile = f
 	}
 
 	// 2. Initialize SQLite database if configured
 	if cfg.SQLite.Enabled && cfg.SQLite.Path != "" {
 		sqlStore, err := storage.NewSQLiteStorage(cfg.SQLite.Path)
 		if err != nil {
+			_ = e.Close()
 			return nil, fmt.Errorf("initializing sqlite exporter: %w", err)
 		}
 		e.sqliteStore = sqlStore
 	}
 
 	return e, nil
+}
+
+// PersistenceStats returns cumulative persistence counters across all sinks.
+func (e *MultiSinkExporter) PersistenceStats() (attempted, succeeded, failed uint64) {
+	return e.persistenceAttempted.Load(), e.persistenceSucceeded.Load(), e.persistenceFailed.Load()
+}
+
+func (e *MultiSinkExporter) recordPersistenceOutcome(sinkErrs []error, sinksConfigured int) error {
+	if sinksConfigured == 0 {
+		return nil
+	}
+	e.persistenceAttempted.Add(1)
+	if e.accounting != nil {
+		e.accounting.PersistenceAttempted.Add(1)
+	}
+
+	joined := errors.Join(sinkErrs...)
+	if joined != nil {
+		e.persistenceFailed.Add(1)
+		if e.accounting != nil {
+			e.accounting.PersistenceFailed.Add(1)
+		}
+		return joined
+	}
+
+	e.persistenceSucceeded.Add(1)
+	if e.accounting != nil {
+		e.accounting.PersistenceSucceeded.Add(1)
+	}
+	return nil
 }
 
 // StartPrometheusServer starts the Prometheus HTTP metrics exporter.
@@ -133,32 +188,45 @@ func (e *MultiSinkExporter) StartPrometheusServer(ctx context.Context) error {
 
 // ExportEvent writes an enriched security event to JSONL and SQLite.
 func (e *MultiSinkExporter) ExportEvent(ev *telemetry.SecurityEvent) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if ev == nil {
 		return nil
 	}
 
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	var sinkErrs []error
+	sinks := 0
+
 	if e.sqliteStore != nil {
-		_ = e.sqliteStore.WriteEvent(ev)
+		sinks++
+		if err := e.sqliteStore.WriteEvent(ev); err != nil {
+			sinkErrs = append(sinkErrs, fmt.Errorf("sqlite WriteEvent: %w", err))
+		}
 	}
 
-	if e.eventsFile == nil {
-		return nil
+	if e.eventsFile != nil {
+		sinks++
+		data, err := json.Marshal(ev)
+		if err != nil {
+			sinkErrs = append(sinkErrs, fmt.Errorf("marshal event: %w", err))
+		} else {
+			data = append(data, '\n')
+			if _, wErr := e.eventsFile.Write(data); wErr != nil {
+				sinkErrs = append(sinkErrs, fmt.Errorf("jsonl WriteEvent: %w", wErr))
+			}
+		}
 	}
 
-	data, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = e.eventsFile.Write(data)
-	return err
+	return e.recordPersistenceOutcome(sinkErrs, sinks)
 }
 
 // ExportAlert writes an alert to JSONL, SQLite, updates Prometheus counters, and posts to Webhook.
 func (e *MultiSinkExporter) ExportAlert(alert *detection.Alert) error {
+	if alert == nil {
+		return nil
+	}
+
 	e.mu.Lock()
 	key := fmt.Sprintf("%s:%s", alert.RuleID, alert.Severity)
 	ctr, ok := e.alertCounts[key]
@@ -168,18 +236,29 @@ func (e *MultiSinkExporter) ExportAlert(alert *detection.Alert) error {
 	}
 	ctr.Add(1)
 
-	if e.sqliteStore != nil && alert != nil {
-		_ = e.sqliteStore.WriteAlert(alert)
-	}
+	var sinkErrs []error
+	sinks := 0
 
-	var writeErr error
-	if e.alertsFile != nil && alert != nil {
-		data, err := json.Marshal(alert)
-		if err == nil {
-			data = append(data, '\n')
-			_, writeErr = e.alertsFile.Write(data)
+	if e.sqliteStore != nil {
+		sinks++
+		if err := e.sqliteStore.WriteAlert(alert); err != nil {
+			sinkErrs = append(sinkErrs, fmt.Errorf("sqlite WriteAlert: %w", err))
 		}
 	}
+
+	if e.alertsFile != nil {
+		sinks++
+		data, err := json.Marshal(alert)
+		if err != nil {
+			sinkErrs = append(sinkErrs, fmt.Errorf("marshal alert: %w", err))
+		} else {
+			data = append(data, '\n')
+			if _, wErr := e.alertsFile.Write(data); wErr != nil {
+				sinkErrs = append(sinkErrs, fmt.Errorf("jsonl WriteAlert: %w", wErr))
+			}
+		}
+	}
+	err := e.recordPersistenceOutcome(sinkErrs, sinks)
 	e.mu.Unlock()
 
 	// Webhook dispatch (asynchronous)
@@ -187,17 +266,17 @@ func (e *MultiSinkExporter) ExportAlert(alert *detection.Alert) error {
 		go e.sendWebhook(alert)
 	}
 
-	return writeErr
+	return err
 }
 
 // ExportMitigation writes a mitigation record to JSONL, SQLite, and updates counters.
 func (e *MultiSinkExporter) ExportMitigation(rec *mitigation.Record) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if rec == nil {
 		return nil
 	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	successStr := "true"
 	if !rec.Success {
@@ -211,20 +290,30 @@ func (e *MultiSinkExporter) ExportMitigation(rec *mitigation.Record) error {
 	}
 	ctr.Add(1)
 
+	var sinkErrs []error
+	sinks := 0
+
 	if e.sqliteStore != nil {
-		_ = e.sqliteStore.WriteMitigation(rec)
+		sinks++
+		if err := e.sqliteStore.WriteMitigation(rec); err != nil {
+			sinkErrs = append(sinkErrs, fmt.Errorf("sqlite WriteMitigation: %w", err))
+		}
 	}
 
 	if e.mitigFile != nil {
+		sinks++
 		data, err := json.Marshal(rec)
 		if err != nil {
-			return err
+			sinkErrs = append(sinkErrs, fmt.Errorf("marshal mitigation: %w", err))
+		} else {
+			data = append(data, '\n')
+			if _, wErr := e.mitigFile.Write(data); wErr != nil {
+				sinkErrs = append(sinkErrs, fmt.Errorf("jsonl WriteMitigation: %w", wErr))
+			}
 		}
-		data = append(data, '\n')
-		_, err = e.mitigFile.Write(data)
-		return err
 	}
-	return nil
+
+	return e.recordPersistenceOutcome(sinkErrs, sinks)
 }
 
 func (e *MultiSinkExporter) sendWebhook(alert *detection.Alert) {
@@ -307,6 +396,19 @@ func (e *MultiSinkExporter) handlePrometheusMetrics(w http.ResponseWriter, r *ht
 		}
 	}
 	e.mu.Unlock()
+
+	// 5. Durable Sink Persistence Accounting (separate from kernel hook accounting)
+	fmt.Fprintf(w, "\n# HELP containerguard_persistence_attempted_total Total persistence batch writes attempted\n")
+	fmt.Fprintf(w, "# TYPE containerguard_persistence_attempted_total counter\n")
+	fmt.Fprintf(w, "containerguard_persistence_attempted_total %d\n\n", e.persistenceAttempted.Load())
+
+	fmt.Fprintf(w, "# HELP containerguard_persistence_succeeded_total Total persistence batch writes succeeded\n")
+	fmt.Fprintf(w, "# TYPE containerguard_persistence_succeeded_total counter\n")
+	fmt.Fprintf(w, "containerguard_persistence_succeeded_total %d\n\n", e.persistenceSucceeded.Load())
+
+	fmt.Fprintf(w, "# HELP containerguard_persistence_failed_total Total persistence batch writes failed\n")
+	fmt.Fprintf(w, "# TYPE containerguard_persistence_failed_total counter\n")
+	fmt.Fprintf(w, "containerguard_persistence_failed_total %d\n", e.persistenceFailed.Load())
 }
 
 // Close flushes and closes active export files.

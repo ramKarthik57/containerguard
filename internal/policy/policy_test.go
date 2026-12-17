@@ -7,6 +7,42 @@ import (
 	"time"
 )
 
+func TestPolicyDefaultConfigIsAuditOnly(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Mitigation.Mode != "audit" {
+		t.Fatalf("DefaultConfig mitigation.mode must be 'audit', got %q", cfg.Mitigation.Mode)
+	}
+	if cfg.Mitigation.DefaultAction != "alert" {
+		t.Fatalf("DefaultConfig default_action must be 'alert', got %q", cfg.Mitigation.DefaultAction)
+	}
+	if cfg.Mitigation.AllowCgroupKillEscalation {
+		t.Fatalf("DefaultConfig allow_cgroup_kill_escalation must be false")
+	}
+	if len(cfg.Mitigation.AllowedTargets) != 0 {
+		t.Fatalf("DefaultConfig allowed_targets must be empty")
+	}
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("DefaultConfig must pass Validate: %v", err)
+	}
+}
+
+func TestShippedConfigIsAuditOnlyAndValid(t *testing.T) {
+	cfgPath := filepath.Join("..", "..", "configs", "containerguard.yaml")
+	cfg, err := LoadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("shipped config %s failed LoadFile/Validate: %v", cfgPath, err)
+	}
+	if cfg.Mitigation.Mode != "audit" {
+		t.Fatalf("shipped config mitigation.mode must default to 'audit', got %q", cfg.Mitigation.Mode)
+	}
+	if cfg.Mitigation.AllowCgroupKillEscalation {
+		t.Fatalf("shipped config allow_cgroup_kill_escalation must default to false")
+	}
+	if len(cfg.Rules) != 7 {
+		t.Fatalf("expected 7 rules in shipped config, got %d", len(cfg.Rules))
+	}
+}
+
 func TestPolicyLoadAndValidate(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgFile := filepath.Join(tmpDir, "config.yaml")
@@ -23,6 +59,8 @@ mitigation:
   mode: "enforce"
   default_action: "kill"
   cooldown: 2s
+  allow_cgroup_kill_escalation: false
+  allowed_targets: ["cg-lab-victim"]
 export:
   jsonl:
     events_log: "test_events.jsonl"
@@ -67,7 +105,62 @@ rules:
 	}
 }
 
-func TestPolicyDynamicReload(t *testing.T) {
+func TestPolicyValidateStrictEnumsAndAllowlist(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"invalid_mode", func(c *Config) { c.Mitigation.Mode = "permissive" }},
+		{"uppercase_mode", func(c *Config) { c.Mitigation.Mode = "ENFORCE" }},
+		{"invalid_default_action", func(c *Config) { c.Mitigation.DefaultAction = "terminate" }},
+		{"negative_cooldown", func(c *Config) { c.Mitigation.Cooldown = -1 * time.Second }},
+		{"enforce_without_allowlist", func(c *Config) {
+			c.Mitigation.Mode = "enforce"
+			c.Mitigation.AllowedTargets = nil
+		}},
+		{"enforce_with_host_allowlist", func(c *Config) {
+			c.Mitigation.Mode = "enforce"
+			c.Mitigation.AllowedTargets = []string{"host"}
+		}},
+		{"enforce_with_wildcard_allowlist", func(c *Config) {
+			c.Mitigation.Mode = "enforce"
+			c.Mitigation.AllowedTargets = []string{"*"}
+		}},
+		{"invalid_rule_severity", func(c *Config) {
+			c.Rules = []RuleDefinition{{
+				ID: "R1", Severity: "EXTREME", Enabled: true,
+				Conditions: RuleConditions{MatchBinaries: []string{"nmap"}},
+			}}
+		}},
+		{"invalid_rule_action", func(c *Config) {
+			c.Rules = []RuleDefinition{{
+				ID: "R1", Severity: "HIGH", MitigationAction: "drop", Enabled: true,
+				Conditions: RuleConditions{MatchBinaries: []string{"nmap"}},
+			}}
+		}},
+		{"duplicate_rule_id", func(c *Config) {
+			c.Rules = []RuleDefinition{
+				{ID: "R1", Severity: "HIGH", Enabled: false},
+				{ID: "R1", Severity: "LOW", Enabled: false},
+			}
+		}},
+		{"enabled_rule_no_conditions", func(c *Config) {
+			c.Rules = []RuleDefinition{{ID: "R1", Severity: "HIGH", Enabled: true}}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.mutate(cfg)
+			if err := Validate(cfg); err == nil {
+				t.Fatalf("expected Validate to fail for %s, but it succeeded", tc.name)
+			}
+		})
+	}
+}
+
+func TestPolicyDynamicReloadAndInvalidRetention(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgFile := filepath.Join(tmpDir, "config.yaml")
 
@@ -90,14 +183,12 @@ rules:
 	}
 	defer mgr.Close()
 
-	reloaded := false
+	reloadCount := 0
 	mgr.OnReload(func(oldCfg, newCfg *Config) {
-		reloaded = true
-		if newCfg.Daemon.RingbufSizeKB != 16384 {
-			t.Errorf("Expected reloaded RingbufSizeKB 16384, got %d", newCfg.Daemon.RingbufSizeKB)
-		}
+		reloadCount++
 	})
 
+	// 1. Valid reload succeeds
 	yaml2 := `
 version: "v2"
 daemon:
@@ -112,17 +203,35 @@ rules:
 	if err := os.WriteFile(cfgFile, []byte(yaml2), 0644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-
 	if err := mgr.Reload(); err != nil {
 		t.Fatalf("Reload failed: %v", err)
 	}
-
-	if !reloaded {
-		t.Errorf("Expected onReload callback to fire")
+	if reloadCount != 1 || len(mgr.Get().Rules) != 2 {
+		t.Fatalf("expected 1 reload and 2 rules, got count=%d rules=%d", reloadCount, len(mgr.Get().Rules))
 	}
 
-	cfg := mgr.Get()
-	if len(cfg.Rules) != 2 {
-		t.Errorf("Expected 2 rules after reload, got %d", len(cfg.Rules))
+	// 2. Invalid reload (e.g. enforce without allowlist or bad YAML) MUST fail and retain yaml2
+	badYaml := `
+version: "v2"
+mitigation:
+  mode: "enforce"
+  default_action: "kill"
+daemon:
+  ringbuf_size_kb: 16384
+  pending_ttl: 1s
+`
+	if err := os.WriteFile(cfgFile, []byte(badYaml), 0644); err != nil {
+		t.Fatalf("WriteFile badYaml failed: %v", err)
+	}
+	if err := mgr.Reload(); err == nil {
+		t.Fatalf("expected invalid reload to return error")
+	}
+	if reloadCount != 1 {
+		t.Errorf("OnReload callback must NOT fire on invalid reload (got count=%d)", reloadCount)
+	}
+	retained := mgr.Get()
+	if retained.Mitigation.Mode != "audit" || len(retained.Rules) != 2 || retained.Daemon.RingbufSizeKB != 16384 {
+		t.Errorf("expected previous valid config to remain intact after failed reload, got mode=%s rules=%d",
+			retained.Mitigation.Mode, len(retained.Rules))
 	}
 }

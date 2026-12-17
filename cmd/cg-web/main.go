@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,16 +24,25 @@ import (
 	"syscall"
 	"time"
 
-	_ "embed"
 	_ "modernc.org/sqlite"
 )
 
+const (
+	disposablePrefix = "cg-lab-"
+	disposableLabel  = "containerguard.disposable=true"
+)
+
+// Config holds runtime settings for the cg-web server.
 type Config struct {
-	Port       int
-	MetricsURL string
-	DBPath     string
-	ConfigPath string
-	RootDir    string
+	BindAddr       string
+	Port           int
+	AllowNonLocal  bool
+	EnableControls bool
+	AdminToken     string
+	MetricsURL     string
+	DBPath         string
+	ConfigPath     string
+	RootDir        string
 }
 
 type Server struct {
@@ -38,17 +54,21 @@ type Server struct {
 	clientMu   sync.Mutex
 	lastScrape map[string]float64
 	lastStatus []byte
+	simSem     chan struct{}
 }
 
 type StatusResponse struct {
-	DaemonRunning  bool               `json:"daemon_running"`
-	DaemonPID      int                `json:"daemon_pid"`
-	KernelVersion  string             `json:"kernel_version"`
-	Metrics        map[string]float64 `json:"metrics"`
-	InvariantValid bool               `json:"invariant_valid"`
-	ProofText      string             `json:"proof_text"`
-	Containers     []ContainerInfo    `json:"containers"`
-	LastUpdated    string             `json:"last_updated"`
+	DaemonRunning   bool               `json:"daemon_running"`
+	DaemonPID       int                `json:"daemon_pid"`
+	KernelVersion   string             `json:"kernel_version"`
+	Metrics         map[string]float64 `json:"metrics"`
+	InvariantValid  bool               `json:"invariant_valid"`
+	ProofText       string             `json:"proof_text"`
+	Containers      []ContainerInfo    `json:"containers"`
+	ReadOnly        bool               `json:"read_only"`
+	ControlsEnabled bool               `json:"controls_enabled"`
+	BindAddr        string             `json:"bind_addr"`
+	LastUpdated     string             `json:"last_updated"`
 }
 
 type ContainerInfo struct {
@@ -61,74 +81,257 @@ type ContainerInfo struct {
 }
 
 type SimulationRequest struct {
-	Type        string `json:"type"` // "writable_exec", "breakout", "shell_ingress", "recon", "benign"
+	Type        string `json:"type"` // "writable_exec", "breakout", "shell_ingress", "benign"
 	ContainerID string `json:"container_id,omitempty"`
 }
 
+type ObservedAlert struct {
+	ID       string `json:"id"`
+	RuleID   string `json:"rule_id"`
+	Severity string `json:"severity"`
+	Action   string `json:"action"`
+}
+
+type ObservedMitigation struct {
+	ID          string `json:"id"`
+	RuleID      string `json:"rule_id"`
+	ActionTaken string `json:"action_taken"`
+	Mode        string `json:"mode"`
+	Success     bool   `json:"success"`
+	Message     string `json:"message"`
+}
+
 type SimulationResponse struct {
-	Success      bool   `json:"success"`
-	RuleTriggered string `json:"rule_triggered"`
-	ActionTaken  string `json:"action_taken"`
-	Target       string `json:"target"`
-	Output       string `json:"output"`
-	DurationMs   int64  `json:"duration_ms"`
-	Timestamp    string `json:"timestamp"`
+	Success               bool                 `json:"success"`
+	Intercepted           bool                 `json:"intercepted"`
+	RuleTriggered         string               `json:"rule_triggered"`
+	ActionTaken           string               `json:"action_taken"`
+	Target                string               `json:"target"`
+	ContainerRunningAfter bool                 `json:"container_running_after"`
+	ObservedAlerts        []ObservedAlert      `json:"observed_alerts"`
+	ObservedMitigations   []ObservedMitigation `json:"observed_mitigations"`
+	Output                string               `json:"output"`
+	DurationMs            int64                `json:"duration_ms"`
+	Timestamp             string               `json:"timestamp"`
+}
+
+// isLoopbackHost returns true only for verified loopback hostnames/IPs.
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateServerConfig enforces loopback-only default and fail-closed binding checks.
+func ValidateServerConfig(cfg Config) error {
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return fmt.Errorf("invalid listen port %d", cfg.Port)
+	}
+	if strings.TrimSpace(cfg.BindAddr) == "" {
+		return fmt.Errorf("bind address cannot be empty")
+	}
+	if !isLoopbackHost(cfg.BindAddr) {
+		if !cfg.AllowNonLocal {
+			return fmt.Errorf("refusing non-local bind address %q without -allow-non-local", cfg.BindAddr)
+		}
+		if len(strings.TrimSpace(cfg.AdminToken)) < 16 {
+			return fmt.Errorf("non-local bind address %q requires an admin token (>= 16 chars)", cfg.BindAddr)
+		}
+	}
+	if cfg.EnableControls && len(strings.TrimSpace(cfg.AdminToken)) < 16 {
+		return fmt.Errorf("enabled operator controls require an admin token (>= 16 chars)")
+	}
+	return nil
+}
+
+func generateRandomToken() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func resolvePath(absRoot, p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(absRoot, p)
+}
+
+// isDisposableLabContainer checks whether a user-supplied container name/ID is explicitly allowlisted.
+func isDisposableLabContainer(name string) bool {
+	clean := strings.TrimSpace(name)
+	return strings.HasPrefix(clean, disposablePrefix) && len(clean) > len(disposablePrefix) && !strings.ContainsAny(clean, " /\\;|&$`")
 }
 
 func main() {
+	bindAddr := flag.String("bind", "127.0.0.1", "HTTP listen IP/host (loopback by default)")
 	port := flag.Int("port", 8080, "Web dashboard HTTP listen port")
+	allowNonLocal := flag.Bool("allow-non-local", false, "Explicitly opt in to non-loopback HTTP binding (requires -admin-token)")
+	enableControls := flag.Bool("enable-controls", false, "Enable mutating lab simulation and reload controls (read-only by default)")
+	adminToken := flag.String("admin-token", os.Getenv("CG_WEB_ADMIN_TOKEN"), "Operator bearer/header token for protected controls")
 	metricsURL := flag.String("metrics-url", "http://127.0.0.1:9115/metrics", "ContainerGuard Prometheus metrics endpoint")
 	dbPath := flag.String("db", "docs/evidence/containerguard_evidence.db", "SQLite evidence database path")
 	configPath := flag.String("config", "configs/containerguard.yaml", "YAML policy configuration path")
 	rootDir := flag.String("root", ".", "Project root directory")
 	flag.Parse()
 
-	mURL := strings.Replace(*metricsURL, "localhost", "127.0.0.1", 1)
-
 	absRoot, err := filepath.Abs(*rootDir)
 	if err != nil {
 		log.Fatalf("Failed to resolve root dir: %v", err)
 	}
 
-	cfg := Config{
-		Port:       *port,
-		MetricsURL: mURL,
-		DBPath:     filepath.Join(absRoot, *dbPath),
-		ConfigPath: filepath.Join(absRoot, *configPath),
-		RootDir:    absRoot,
+	token := strings.TrimSpace(*adminToken)
+	if (*enableControls || !isLoopbackHost(*bindAddr)) && token == "" {
+		generated, gErr := generateRandomToken()
+		if gErr != nil {
+			log.Fatalf("Failed to generate operator token: %v", gErr)
+		}
+		token = generated
+		log.Printf("[cg-web] Generated ephemeral operator token (pass via X-CG-Token or Authorization: Bearer): %s", token)
 	}
 
-	srv := &Server{
+	mURL := strings.Replace(*metricsURL, "localhost", "127.0.0.1", 1)
+
+	cfg := Config{
+		BindAddr:       *bindAddr,
+		Port:           *port,
+		AllowNonLocal:  *allowNonLocal,
+		EnableControls: *enableControls,
+		AdminToken:     token,
+		MetricsURL:     mURL,
+		DBPath:         resolvePath(absRoot, *dbPath),
+		ConfigPath:     resolvePath(absRoot, *configPath),
+		RootDir:        absRoot,
+	}
+
+	if err := ValidateServerConfig(cfg); err != nil {
+		log.Fatalf("[cg-web] Invalid server configuration: %v", err)
+	}
+
+	srv := NewServer(cfg)
+	srv.initDB()
+
+	// Background scraper & SSE broadcaster (observation only; never auto-spawns privileged daemons)
+	go srv.broadcastLoop()
+
+	addr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.Port))
+	log.Printf("[cg-web] Listening on http://%s (read_only=%v, controls_enabled=%v)", addr, !cfg.EnableControls, cfg.EnableControls)
+	log.Printf("[cg-web] Prometheus endpoint: %s", cfg.MetricsURL)
+	log.Printf("[cg-web] SQLite Database: %s", cfg.DBPath)
+
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	if err := httpServer.ListenAndServe(); err != nil {
+		log.Fatalf("Server exited: %v", err)
+	}
+}
+
+// NewServer constructs a configured Server instance.
+func NewServer(cfg Config) *Server {
+	return &Server{
 		cfg:        cfg,
 		clients:    make(map[chan []byte]bool),
 		lastScrape: make(map[string]float64),
+		simSem:     make(chan struct{}, 1),
 	}
+}
 
-	srv.initDB()
-	srv.startDaemonIfNeeded()
-
-	// Background scraper & SSE broadcaster
-	go srv.broadcastLoop()
-
+// Handler builds the HTTP router with security middleware applied.
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", srv.handleIndex)
-	mux.HandleFunc("/api/status", srv.handleStatus)
-	mux.HandleFunc("/api/events", srv.handleEvents)
-	mux.HandleFunc("/api/alerts", srv.handleAlerts)
-	mux.HandleFunc("/api/mitigations", srv.handleMitigations)
-	mux.HandleFunc("/api/stream", srv.handleSSE)
-	mux.HandleFunc("/api/action/simulate", srv.handleSimulate)
-	mux.HandleFunc("/api/action/hot-reload", srv.handleHotReload)
-	mux.HandleFunc("/api/action/daemon", srv.handleDaemonControl)
-	mux.HandleFunc("/api/query", srv.handleSQLQuery)
+	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/api/status", s.requireReadAuth(s.handleStatus))
+	mux.HandleFunc("/api/events", s.requireReadAuth(s.handleEvents))
+	mux.HandleFunc("/api/alerts", s.requireReadAuth(s.handleAlerts))
+	mux.HandleFunc("/api/mitigations", s.requireReadAuth(s.handleMitigations))
+	mux.HandleFunc("/api/stream", s.requireReadAuth(s.handleSSE))
+	mux.HandleFunc("/api/query", s.requireReadAuth(s.handleSQLQuery))
+	mux.HandleFunc("/api/action/simulate", s.requireOperatorAuth(s.handleSimulate))
+	mux.HandleFunc("/api/action/hot-reload", s.requireOperatorAuth(s.handleHotReload))
+	mux.HandleFunc("/api/action/daemon", s.requireOperatorAuth(s.handleDaemonControl))
+	return mux
+}
 
-	addr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
-	log.Printf("[cg-web] ContainerGuard Enterprise Web Console listening on http://localhost:%d", cfg.Port)
-	log.Printf("[cg-web] Connected to Prometheus: %s", cfg.MetricsURL)
-	log.Printf("[cg-web] SQLite Database: %s", cfg.DBPath)
+func (s *Server) extractToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-CG-Token")); tok != "" {
+		return tok
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
 
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatalf("Server exited: %v", err)
+func (s *Server) validToken(provided string) bool {
+	if s.cfg.AdminToken == "" || provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.AdminToken)) == 1
+}
+
+func (s *Server) validSameOrigin(r *http.Request) bool {
+	secFetch := strings.TrimSpace(strings.ToLower(r.Header.Get("Sec-Fetch-Site")))
+	if secFetch != "" && secFetch != "same-origin" && secFetch != "none" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if isLoopbackHost(s.cfg.BindAddr) {
+		return isLoopbackHost(host)
+	}
+	return strings.EqualFold(host, s.cfg.BindAddr)
+}
+
+// requireReadAuth enforces bearer auth on read endpoints when non-local binding is active.
+func (s *Server) requireReadAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(s.cfg.BindAddr) {
+			if !s.validToken(s.extractToken(r)) {
+				http.Error(w, "Unauthorized: valid operator token required for non-local access", http.StatusUnauthorized)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+// requireOperatorAuth enforces read-only gating, CSRF origin verification, and token auth on mutating actions.
+func (s *Server) requireOperatorAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.cfg.EnableControls {
+			http.Error(w, "Forbidden: web console is in read-only mode (enable with -enable-controls)", http.StatusForbidden)
+			return
+		}
+		if !s.validSameOrigin(r) {
+			http.Error(w, "Forbidden: cross-origin request rejected by CSRF guard", http.StatusForbidden)
+			return
+		}
+		if !s.validToken(s.extractToken(r)) {
+			http.Error(w, "Unauthorized: valid X-CG-Token or Authorization Bearer token required", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
 	}
 }
 
@@ -151,50 +354,12 @@ func (s *Server) detectDaemon() {
 			s.mu.Lock()
 			s.daemonPID = pid
 			s.mu.Unlock()
-			log.Printf("[cg-web] Detected active ContainerGuard daemon (PID %d)", pid)
 			return
 		}
 	}
 	s.mu.Lock()
 	s.daemonPID = 0
 	s.mu.Unlock()
-}
-
-func (s *Server) startDaemonIfNeeded() {
-	s.detectDaemon()
-	s.mu.RLock()
-	pid := s.daemonPID
-	s.mu.RUnlock()
-	if pid > 0 {
-		return
-	}
-	daemonBin := filepath.Join(s.cfg.RootDir, "bin/containerguard")
-	if _, err := os.Stat(daemonBin); err != nil {
-		log.Printf("[cg-web] Daemon binary not found at %s", daemonBin)
-		return
-	}
-	log.Printf("[cg-web] Auto-starting ContainerGuard daemon: %s", daemonBin)
-	cmd := exec.Command(daemonBin,
-		"-config", s.cfg.ConfigPath,
-		"-events-log", filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_events.jsonl"),
-		"-alerts-log", filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_alerts.jsonl"),
-		"-mitigations-log", filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_mitigations.jsonl"),
-	)
-	logFile, err := os.OpenFile(filepath.Join(s.cfg.RootDir, "docs/evidence/daemon_web.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err == nil {
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-	}
-	if err := cmd.Start(); err == nil {
-		s.mu.Lock()
-		s.daemonPID = cmd.Process.Pid
-		s.mu.Unlock()
-		log.Printf("[cg-web] ContainerGuard daemon started successfully (PID %d)", cmd.Process.Pid)
-		time.Sleep(1 * time.Second)
-		s.initDB()
-	} else {
-		log.Printf("[cg-web] Note: Daemon startup required root/CAP_BPF privileges: %v", err)
-	}
 }
 
 func (s *Server) scrapeMetrics() map[string]float64 {
@@ -235,7 +400,9 @@ func (s *Server) scrapeMetrics() map[string]float64 {
 
 func (s *Server) getContainers() []ContainerInfo {
 	var list []ContainerInfo
-	out, err := exec.Command("docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.State}}").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.State}}").Output()
 	if err != nil {
 		return list
 	}
@@ -259,6 +426,38 @@ func (s *Server) getContainers() []ContainerInfo {
 	return list
 }
 
+func (s *Server) buildStatusSnapshot() StatusResponse {
+	s.detectDaemon()
+	metrics := s.scrapeMetrics()
+	containers := s.getContainers()
+	kernelOut, _ := exec.Command("uname", "-r").Output()
+
+	hooks := metrics["containerguard_hook_calls_total"]
+	submits := metrics["containerguard_ringbuf_submitted_total"]
+	drops := metrics["containerguard_ringbuf_reserve_drops_total"]
+	invSat := len(metrics) > 0 && metrics["containerguard_loss_invariant_satisfied"] == 1
+
+	proof := fmt.Sprintf("%.0f (Hooks) = %.0f (Submissions) + %.0f (Drops)", hooks, submits, drops)
+
+	s.mu.RLock()
+	daemonPID := s.daemonPID
+	s.mu.RUnlock()
+
+	return StatusResponse{
+		DaemonRunning:   daemonPID > 0 && len(metrics) > 0,
+		DaemonPID:       daemonPID,
+		KernelVersion:   strings.TrimSpace(string(kernelOut)),
+		Metrics:         metrics,
+		InvariantValid:  invSat,
+		ProofText:       proof,
+		Containers:      containers,
+		ReadOnly:        !s.cfg.EnableControls,
+		ControlsEnabled: s.cfg.EnableControls,
+		BindAddr:        s.cfg.BindAddr,
+		LastUpdated:     time.Now().UTC().Format("15:04:05 UTC"),
+	}
+}
+
 func (s *Server) broadcastLoop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -267,35 +466,7 @@ func (s *Server) broadcastLoop() {
 		if s.db == nil {
 			s.initDB()
 		}
-		s.detectDaemon()
-		metrics := s.scrapeMetrics()
-		containers := s.getContainers()
-
-		kernelOut, _ := exec.Command("uname", "-r").Output()
-		kernel := strings.TrimSpace(string(kernelOut))
-
-		hooks := metrics["containerguard_hook_calls_total"]
-		submits := metrics["containerguard_ringbuf_submitted_total"]
-		drops := metrics["containerguard_ringbuf_reserve_drops_total"]
-		invSat := metrics["containerguard_loss_invariant_satisfied"] == 1
-
-		proof := fmt.Sprintf("%.0f (Hooks) = %.0f (Submissions) + %.0f (Drops)", hooks, submits, drops)
-
-		s.mu.RLock()
-		daemonPID := s.daemonPID
-		s.mu.RUnlock()
-
-		status := StatusResponse{
-			DaemonRunning:  daemonPID > 0 && len(metrics) > 0,
-			DaemonPID:      daemonPID,
-			KernelVersion:  kernel,
-			Metrics:        metrics,
-			InvariantValid: invSat,
-			ProofText:      proof,
-			Containers:     containers,
-			LastUpdated:    time.Now().Format("15:04:05 MST"),
-		}
-
+		status := s.buildStatusSnapshot()
 		payload, _ := json.Marshal(status)
 		s.mu.Lock()
 		s.lastStatus = payload
@@ -322,7 +493,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	ch := make(chan []byte, 10)
 	s.clientMu.Lock()
@@ -354,49 +524,23 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	if len(cached) > 0 {
-		w.Write(cached)
+		_, _ = w.Write(cached)
 		return
 	}
 
-	s.detectDaemon()
-	metrics := s.scrapeMetrics()
-	containers := s.getContainers()
-	kernelOut, _ := exec.Command("uname", "-r").Output()
-
-	hooks := metrics["containerguard_hook_calls_total"]
-	submits := metrics["containerguard_ringbuf_submitted_total"]
-	drops := metrics["containerguard_ringbuf_reserve_drops_total"]
-	invSat := metrics["containerguard_loss_invariant_satisfied"] == 1
-
-	proof := fmt.Sprintf("%.0f (Hooks) = %.0f (Submissions) + %.0f (Drops)", hooks, submits, drops)
-
-	s.mu.RLock()
-	daemonPID := s.daemonPID
-	s.mu.RUnlock()
-
-	status := StatusResponse{
-		DaemonRunning:  daemonPID > 0 && len(metrics) > 0,
-		DaemonPID:      daemonPID,
-		KernelVersion:  strings.TrimSpace(string(kernelOut)),
-		Metrics:        metrics,
-		InvariantValid: invSat,
-		ProofText:      proof,
-		Containers:     containers,
-		LastUpdated:    time.Now().Format("15:04:05 MST"),
-	}
-
+	status := s.buildStatusSnapshot()
 	payload, _ := json.Marshal(status)
 	s.mu.Lock()
 	s.lastStatus = payload
 	s.mu.Unlock()
-	w.Write(payload)
+	_, _ = w.Write(payload)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	limit := 50
 	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 && parsed <= 100 {
 			limit = parsed
 		}
 	}
@@ -412,7 +556,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				var capturedAt string
 				var tgid uint32
 				var comm, filename, cid, cname string
-				rows.Scan(&seq, &ts, &capturedAt, &tgid, &comm, &filename, &cid, &cname)
+				_ = rows.Scan(&seq, &ts, &capturedAt, &tgid, &comm, &filename, &cid, &cname)
 				events = append(events, map[string]interface{}{
 					"id":             seq,
 					"seq_num":        seq,
@@ -426,16 +570,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					"container_name": cname,
 				})
 			}
-			json.NewEncoder(w).Encode(events)
+			_ = json.NewEncoder(w).Encode(events)
 			return
 		}
 	}
 
-	// Fallback to JSONL file if DB is not open
 	eventsFile := filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_events.jsonl")
 	data, err := os.ReadFile(eventsFile)
 	if err != nil {
-		json.NewEncoder(w).Encode([]interface{}{})
+		_ = json.NewEncoder(w).Encode([]interface{}{})
 		return
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
@@ -450,7 +593,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			events = append(events, item)
 		}
 	}
-	json.NewEncoder(w).Encode(events)
+	_ = json.NewEncoder(w).Encode(events)
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -463,7 +606,7 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 			for rows.Next() {
 				var id, ruleID, title, severity, action, cid, cname, ts string
 				var seq int64
-				rows.Scan(&id, &seq, &ruleID, &title, &severity, &action, &cid, &cname, &ts)
+				_ = rows.Scan(&id, &seq, &ruleID, &title, &severity, &action, &cid, &cname, &ts)
 				alerts = append(alerts, map[string]interface{}{
 					"id":             id,
 					"seq_num":        seq,
@@ -476,7 +619,7 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 					"timestamp":      ts,
 				})
 			}
-			json.NewEncoder(w).Encode(alerts)
+			_ = json.NewEncoder(w).Encode(alerts)
 			return
 		}
 	}
@@ -484,7 +627,7 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	alertsFile := filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_alerts.jsonl")
 	data, err := os.ReadFile(alertsFile)
 	if err != nil {
-		json.NewEncoder(w).Encode([]interface{}{})
+		_ = json.NewEncoder(w).Encode([]interface{}{})
 		return
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
@@ -495,7 +638,7 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 			alerts = append(alerts, item)
 		}
 	}
-	json.NewEncoder(w).Encode(alerts)
+	_ = json.NewEncoder(w).Encode(alerts)
 }
 
 func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
@@ -509,7 +652,7 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 				var id, alertID, ruleID, actionTaken, mode, cid, cname, message, ts string
 				var tgid uint32
 				var success int
-				rows.Scan(&id, &alertID, &ruleID, &actionTaken, &mode, &cid, &cname, &tgid, &success, &message, &ts)
+				_ = rows.Scan(&id, &alertID, &ruleID, &actionTaken, &mode, &cid, &cname, &tgid, &success, &message, &ts)
 				mitigations = append(mitigations, map[string]interface{}{
 					"id":             id,
 					"alert_id":       alertID,
@@ -524,7 +667,7 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 					"timestamp":      ts,
 				})
 			}
-			json.NewEncoder(w).Encode(mitigations)
+			_ = json.NewEncoder(w).Encode(mitigations)
 			return
 		}
 	}
@@ -532,7 +675,7 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 	mitigFile := filepath.Join(s.cfg.RootDir, "docs/evidence/exec_paths_mitigations.jsonl")
 	data, err := os.ReadFile(mitigFile)
 	if err != nil {
-		json.NewEncoder(w).Encode([]interface{}{})
+		_ = json.NewEncoder(w).Encode([]interface{}{})
 		return
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
@@ -543,113 +686,167 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 			mitigations = append(mitigations, item)
 		}
 	}
-	json.NewEncoder(w).Encode(mitigations)
+	_ = json.NewEncoder(w).Encode(mitigations)
+}
+
+func (s *Server) queryObservedForContainer(containerName string) ([]ObservedAlert, []ObservedMitigation) {
+	var alerts []ObservedAlert
+	var mitigs []ObservedMitigation
+	if s.db == nil {
+		return alerts, mitigs
+	}
+
+	aRows, err := s.db.Query(`SELECT id, rule_id, severity, action FROM alerts WHERE container_name = ? ORDER BY seq_num DESC LIMIT 10`, containerName)
+	if err == nil {
+		defer aRows.Close()
+		for aRows.Next() {
+			var a ObservedAlert
+			_ = aRows.Scan(&a.ID, &a.RuleID, &a.Severity, &a.Action)
+			alerts = append(alerts, a)
+		}
+	}
+
+	mRows, err := s.db.Query(`SELECT id, rule_id, action_taken, mode, success, message FROM mitigations WHERE container_name = ? ORDER BY rowid DESC LIMIT 10`, containerName)
+	if err == nil {
+		defer mRows.Close()
+		for mRows.Next() {
+			var m ObservedMitigation
+			var succ int
+			_ = mRows.Scan(&m.ID, &m.RuleID, &m.ActionTaken, &m.Mode, &succ, &m.Message)
+			m.Success = (succ == 1)
+			mitigs = append(mitigs, m)
+		}
+	}
+
+	return alerts, mitigs
 }
 
 func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	select {
+	case s.simSem <- struct{}{}:
+		defer func() { <-s.simSem }()
+	default:
+		http.Error(w, "Too many concurrent simulations; try again shortly", http.StatusTooManyRequests)
 		return
 	}
 
 	var req SimulationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	// Enforce explicit disposable lab container allowlist; never touch baseline containers.
+	targetName := strings.TrimSpace(req.ContainerID)
+	createdEphemeral := false
+	if targetName != "" {
+		if !isDisposableLabContainer(targetName) {
+			http.Error(w, fmt.Sprintf("Forbidden: container %q is not an allowlisted disposable lab container (must begin with %q)", targetName, disposablePrefix), http.StatusForbidden)
+			return
+		}
+		lblOut, err := exec.Command("docker", "inspect", "--format", "{{index .Config.Labels \"containerguard.disposable\"}}", targetName).Output()
+		if err != nil || strings.TrimSpace(string(lblOut)) != "true" {
+			http.Error(w, fmt.Sprintf("Forbidden: target container %q missing required label %s", targetName, disposableLabel), http.StatusForbidden)
+			return
+		}
+	} else {
+		randSuffix, _ := generateRandomToken()
+		if len(randSuffix) > 8 {
+			randSuffix = randSuffix[:8]
+		}
+		targetName = fmt.Sprintf("%s%d-%s", disposablePrefix, time.Now().Unix(), randSuffix)
+		createdEphemeral = true
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
 	start := time.Now()
 	resp := SimulationResponse{
-		Success:   true,
-		Target:    "cg-demo-victim",
-		Timestamp: time.Now().Format("15:04:05 MST"),
+		Success:       true,
+		Target:        targetName,
+		RuleTriggered: "NONE",
+		ActionTaken:   "none",
+		Timestamp:     time.Now().UTC().Format("15:04:05 UTC"),
 	}
 
+	if createdEphemeral {
+		createCmd := exec.CommandContext(ctx, "docker", "run", "-d", "--label", disposableLabel, "--name", targetName, "busybox:latest", "sleep", "60")
+		if out, err := createCmd.CombinedOutput(); err != nil {
+			resp.Success = false
+			resp.Output = "Failed to launch disposable lab container: " + strings.TrimSpace(string(out))
+			resp.DurationMs = time.Since(start).Milliseconds()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		defer func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanCancel()
+			_ = exec.CommandContext(cleanCtx, "docker", "rm", "-f", targetName).Run()
+		}()
+	}
+
+	var cmdOut []byte
+	var cmdErr error
 	switch req.Type {
 	case "writable_exec":
-		resp.RuleTriggered = "CG-RULE-002"
-		resp.ActionTaken = "kill (escalated to cgroup.kill)"
-		// Start disposable victim container, inject exploit
-		exec.Command("docker", "rm", "-f", "cg-demo-victim").Run()
-		createCmd := exec.Command("docker", "run", "-d", "--name", "cg-demo-victim", "busybox:latest", "sleep", "300")
-		if out, err := createCmd.CombinedOutput(); err != nil {
-			resp.Success = false
-			resp.Output = "Failed to launch victim container: " + string(out)
-			break
-		}
-		// Run exploit in background/foreground
-		exploitCmd := exec.Command("docker", "exec", "cg-demo-victim", "sh", "-c", "echo '#!/bin/sh' > /tmp/malicious.sh && chmod +x /tmp/malicious.sh && /tmp/malicious.sh")
-		out, _ := exploitCmd.CombinedOutput()
-		time.Sleep(500 * time.Millisecond)
-
-		// Check if container was terminated
-		inspectOut, _ := exec.Command("docker", "inspect", "--format", "{{.State.Running}}", "cg-demo-victim").Output()
-		isRunning := strings.TrimSpace(string(inspectOut)) == "true"
-		if !isRunning {
-			resp.Output = "Exploit intercepted! Process kill escalated to atomic cgroup.kill. Container terminated in kernel space."
-		} else {
-			resp.Output = "Container still running: " + string(out)
-		}
-
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "sh", "-c", "echo '#!/bin/sh' > /tmp/malicious.sh && chmod +x /tmp/malicious.sh && /tmp/malicious.sh").CombinedOutput()
 	case "breakout":
-		resp.RuleTriggered = "CG-RULE-001"
-		resp.ActionTaken = "kill (escalated to cgroup.kill)"
-		exec.Command("docker", "rm", "-f", "cg-demo-victim").Run()
-		createCmd := exec.Command("docker", "run", "-d", "--name", "cg-demo-victim", "busybox:latest", "sleep", "300")
-		if out, err := createCmd.CombinedOutput(); err != nil {
-			resp.Success = false
-			resp.Output = "Failed to launch victim container: " + string(out)
-			break
-		}
-		out, _ := exec.Command("docker", "exec", "cg-demo-victim", "nsenter", "--help").CombinedOutput()
-		time.Sleep(500 * time.Millisecond)
-		inspectOut, _ := exec.Command("docker", "inspect", "--format", "{{.State.Running}}", "cg-demo-victim").Output()
-		isRunning := strings.TrimSpace(string(inspectOut)) == "true"
-		if !isRunning {
-			resp.Output = "Privileged breakout (nsenter) intercepted! Process kill escalated to atomic cgroup.kill. Container terminated in kernel space."
-		} else {
-			resp.Output = "Breakout binary (nsenter) intercepted! Output: " + string(out)
-		}
-
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "nsenter", "--help").CombinedOutput()
 	case "shell_ingress":
-		resp.RuleTriggered = "CG-RULE-003"
-		resp.ActionTaken = "alert (Interactive Container Shell Ingress)"
-		target := req.ContainerID
-		if target == "" {
-			target = "cg-test-a"
-		}
-		resp.Target = target
-		out, _ := exec.Command("docker", "exec", target, "/bin/sh", "-c", "id; uptime").CombinedOutput()
-		resp.Output = "Interactive shell spawned inside container " + target + ": " + strings.TrimSpace(string(out)) + "\nAction: Audit alert generated; baseline container preserved unharmed."
-
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "/bin/sh", "-c", "id; uptime").CombinedOutput()
 	case "benign":
-		resp.RuleTriggered = "NONE (0.00% False Positive)"
-		resp.ActionTaken = "pass (Zero alerts triggered)"
-		target := req.ContainerID
-		if target == "" {
-			target = "cg-test-a"
-		}
-		resp.Target = target
-		out1, _ := exec.Command("docker", "exec", target, "ls", "-la", "/").CombinedOutput()
-		out2, _ := exec.Command("docker", "exec", target, "date").CombinedOutput()
-		resp.Output = fmt.Sprintf("Benign commands (ls, date) executed cleanly in %s with 0 alerts fired:\n%s\n%s", target, strings.TrimSpace(string(out1)), strings.TrimSpace(string(out2)))
-
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "sh", "-c", "ls -la / && date").CombinedOutput()
 	default:
-		resp.Success = false
-		resp.Output = "Unknown simulation type: " + req.Type
-	}
-
-	resp.DurationMs = time.Since(start).Milliseconds()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
-}
-
-func (s *Server) handleHotReload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, "Unknown simulation type: "+req.Type, http.StatusBadRequest)
 		return
 	}
 
+	// Poll up to 1.2s for real telemetry correlation in SQLite (or fall back gracefully if no DB)
+	var obsAlerts []ObservedAlert
+	var obsMitigs []ObservedMitigation
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		obsAlerts, obsMitigs = s.queryObservedForContainer(targetName)
+		if len(obsAlerts) > 0 && len(obsMitigs) > 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	inspectOut, _ := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", targetName).Output()
+	resp.ContainerRunningAfter = strings.TrimSpace(string(inspectOut)) == "true"
+	resp.ObservedAlerts = obsAlerts
+	resp.ObservedMitigations = obsMitigs
+	resp.Intercepted = len(obsAlerts) > 0
+
+	if len(obsAlerts) > 0 {
+		var rules []string
+		for _, a := range obsAlerts {
+			rules = append(rules, fmt.Sprintf("%s (%s)", a.RuleID, a.Severity))
+		}
+		resp.RuleTriggered = strings.Join(rules, ", ")
+	}
+	if len(obsMitigs) > 0 {
+		var actions []string
+		for _, m := range obsMitigs {
+			actions = append(actions, fmt.Sprintf("%s [%s, success=%v]", m.ActionTaken, m.Mode, m.Success))
+		}
+		resp.ActionTaken = strings.Join(actions, "; ")
+	}
+
+	resp.Output = fmt.Sprintf(
+		"Simulation type=%q executed in disposable container %q (cmd_err=%v).\nObserved Alerts: %d | Observed Mitigations: %d | Container Running After: %v\nCommand Output:\n%s",
+		req.Type, targetName, cmdErr, len(obsAlerts), len(obsMitigs), resp.ContainerRunningAfter, strings.TrimSpace(string(cmdOut)),
+	)
+
+	resp.DurationMs = time.Since(start).Milliseconds()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleHotReload(w http.ResponseWriter, r *http.Request) {
 	s.detectDaemon()
 	s.mu.RLock()
 	pid := s.daemonPID
@@ -657,18 +854,18 @@ func (s *Server) handleHotReload(w http.ResponseWriter, r *http.Request) {
 
 	if pid <= 0 {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"success": false,
 			"error":   "ContainerGuard daemon is not currently running",
 		})
 		return
 	}
 
-	// Send SIGHUP to the daemon
-	err := syscall.Kill(pid, syscall.SIGHUP)
-	if err != nil {
+	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"success": false,
 			"error":   err.Error(),
 		})
@@ -680,21 +877,16 @@ func (s *Server) handleHotReload(w http.ResponseWriter, r *http.Request) {
 	drops := metrics["containerguard_ringbuf_reserve_drops_total"]
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":       true,
-		"message":       fmt.Sprintf("SIGHUP sent to PID %d. Active YAML configuration reloaded with zero downtime.", pid),
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":        true,
+		"message":        fmt.Sprintf("SIGHUP sent to PID %d. Active YAML configuration reloaded.", pid),
 		"events_dropped": drops,
-		"invariant":     metrics["containerguard_loss_invariant_satisfied"] == 1,
-		"timestamp":     time.Now().Format("15:04:05 MST"),
+		"invariant":      len(metrics) > 0 && metrics["containerguard_loss_invariant_satisfied"] == 1,
+		"timestamp":      time.Now().UTC().Format("15:04:05 UTC"),
 	})
 }
 
 func (s *Server) handleDaemonControl(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
 	action := r.URL.Query().Get("action")
 	if action == "stop" {
 		s.detectDaemon()
@@ -702,18 +894,27 @@ func (s *Server) handleDaemonControl(w http.ResponseWriter, r *http.Request) {
 		pid := s.daemonPID
 		s.mu.RUnlock()
 		if pid > 0 {
-			syscall.Kill(pid, syscall.SIGTERM)
+			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+				http.Error(w, "Failed to signal daemon: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			s.mu.Lock()
 			s.daemonPID = 0
 			s.mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "status": "stopped"})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "status": "stopped"})
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "status": "running"})
+	http.Error(w, "Unsupported daemon control action", http.StatusBadRequest)
+}
+
+var allowlistedPresets = map[string]string{
+	"alerts":      "SELECT id, seq_num, rule_id, title, severity, action, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
+	"mitigations": "SELECT id, alert_id, rule_id, action_taken, mode, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
+	"events":      "SELECT seq_num, comm, filename, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
+	"summary":     "SELECT rule_id, severity, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity ORDER BY total DESC LIMIT ?",
 }
 
 func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
@@ -725,19 +926,37 @@ func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := r.URL.Query().Get("q")
-	if query == "" {
-		query = "SELECT id, rule_id, title, severity, action, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT 10"
-	}
-
-	// Read-only safety guardrail
-	lower := strings.ToLower(strings.TrimSpace(query))
-	if !strings.HasPrefix(lower, "select") && !strings.HasPrefix(lower, "explain") {
-		http.Error(w, "Only read-only SELECT queries are permitted", http.StatusForbidden)
+	// Reject arbitrary raw SQL queries; require allowlisted preset templates.
+	if rawQ := strings.TrimSpace(r.URL.Query().Get("q")); rawQ != "" {
+		http.Error(w, "Raw SQL queries are disabled; use allowlisted ?preset=alerts|mitigations|events|summary", http.StatusForbidden)
 		return
 	}
 
-	rows, err := s.db.Query(query)
+	preset := strings.TrimSpace(r.URL.Query().Get("preset"))
+	if preset == "" {
+		preset = "alerts"
+	}
+
+	sqlTemplate, ok := allowlistedPresets[preset]
+	if !ok {
+		http.Error(w, "Invalid preset; allowed values: alerts, mitigations, events, summary", http.StatusBadRequest)
+		return
+	}
+
+	limit := 25
+	if limitStr := strings.TrimSpace(r.URL.Query().Get("limit")); limitStr != "" {
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil || parsed < 1 || parsed > 100 {
+			http.Error(w, "Invalid limit: must be an integer between 1 and 100", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+
+	rows, err := s.db.QueryContext(ctx, sqlTemplate, limit)
 	if err != nil {
 		http.Error(w, "Query error: "+err.Error(), http.StatusBadRequest)
 		return
@@ -752,24 +971,23 @@ func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
 		for i := range values {
 			valuePtrs[i] = &values[i]
 		}
-		rows.Scan(valuePtrs...)
+		_ = rows.Scan(valuePtrs...)
 		rowMap := make(map[string]interface{})
 		for i, col := range cols {
-			var v interface{}
 			val := values[i]
-			b, ok := val.([]byte)
-			if ok {
-				v = string(b)
+			if b, ok := val.([]byte); ok {
+				rowMap[col] = string(b)
 			} else {
-				v = val
+				rowMap[col] = val
 			}
-			rowMap[col] = v
 		}
 		results = append(results, rowMap)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"preset":  preset,
+		"limit":   limit,
 		"columns": cols,
 		"rows":    results,
 		"count":   len(results),
@@ -785,12 +1003,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	indexPath := filepath.Join(s.cfg.RootDir, "cmd/cg-web/index.html")
 	if data, err := os.ReadFile(indexPath); err == nil {
-		w.Write(data)
+		_, _ = w.Write(data)
 		return
 	}
-	w.Write([]byte(htmlTemplate))
+	_, _ = w.Write([]byte(htmlTemplate))
 }
 
 //go:embed index.html
 var htmlTemplate string
-

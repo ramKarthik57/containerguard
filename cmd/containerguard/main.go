@@ -24,10 +24,92 @@ import (
 	"cg-smoke-test/internal/pipeline"
 	"cg-smoke-test/internal/policy"
 	"cg-smoke-test/internal/session"
-	"cg-smoke-test/internal/storage"
 	"cg-smoke-test/internal/telemetry"
 	"cg-smoke-test/internal/tui"
 )
+
+// loadAndValidatePolicy resolves startup policy config, applies CLI overrides, and enforces strict validation.
+// Returns (policyMgr, effectiveConfig, auditLocked, error).
+func loadAndValidatePolicy(
+	configPath string,
+	mitigationMode string,
+	eventsLog string,
+	alertsLog string,
+	mitigationsLog string,
+	ringbufSizeKB int,
+	pendingTTL time.Duration,
+) (*policy.Manager, *policy.Config, bool, error) {
+	if mitigationMode != "" && mitigationMode != "audit" && mitigationMode != "enforce" {
+		return nil, nil, false, fmt.Errorf("invalid -mode flag %q: must be 'audit' or 'enforce'", mitigationMode)
+	}
+	auditLocked := (mitigationMode == "audit")
+
+	var policyMgr *policy.Manager
+	var activePolicy *policy.Config
+	if _, err := os.Stat(configPath); err == nil {
+		mgr, err := policy.NewManager(configPath)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("invalid policy file %s: %w", configPath, err)
+		}
+		policyMgr = mgr
+		cfgCopy := *mgr.Get()
+		activePolicy = &cfgCopy
+		log.Printf("[policy] Loaded configuration from %s (%d rules configured)", configPath, len(activePolicy.Rules))
+	} else if configPath != "" && configPath != "configs/containerguard.yaml" {
+		return nil, nil, false, fmt.Errorf("specified config file %s not accessible: %w", configPath, err)
+	} else {
+		log.Printf("[policy] Config %s not found; using conservative audit-only defaults", configPath)
+		activePolicy = policy.DefaultConfig()
+	}
+
+	if mitigationMode != "" {
+		activePolicy.Mitigation.Mode = mitigationMode
+	}
+	if eventsLog != "" {
+		activePolicy.Export.JSONL.EventsLog = eventsLog
+	}
+	if alertsLog != "" {
+		activePolicy.Export.JSONL.AlertsLog = alertsLog
+	}
+	if mitigationsLog != "" {
+		activePolicy.Export.JSONL.MitigationsLog = mitigationsLog
+	}
+	if ringbufSizeKB != 16384 {
+		activePolicy.Daemon.RingbufSizeKB = ringbufSizeKB
+	}
+	if pendingTTL != 2*time.Second {
+		activePolicy.Daemon.PendingTTL = pendingTTL
+	}
+
+	if err := policy.Validate(activePolicy); err != nil {
+		if policyMgr != nil {
+			policyMgr.Close()
+		}
+		return nil, nil, false, fmt.Errorf("effective policy failed validation: %w", err)
+	}
+	return policyMgr, activePolicy, auditLocked, nil
+}
+
+func registerPolicyReloadHook(
+	policyMgr *policy.Manager,
+	detectionEngine *detection.Engine,
+	mitigEngine *mitigation.Engine,
+	auditLocked bool,
+) {
+	if policyMgr == nil {
+		return
+	}
+	policyMgr.OnReload(func(oldCfg, newCfg *policy.Config) {
+		log.Printf("[policy] Hot-reloading active rules and containment parameters...")
+		detectionEngine.ConfigureFromPolicy(newCfg)
+		nextMitig := newCfg.Mitigation
+		if auditLocked {
+			nextMitig.Mode = "audit"
+			log.Printf("[policy] Startup audit lock active: preserving mode=audit across reload")
+		}
+		mitigEngine.SetConfig(nextMitig)
+	})
+}
 
 func main() {
 	bpfPath := flag.String("bpf", "bpf/execve_events.o", "Path to compiled eBPF ELF object")
@@ -51,66 +133,36 @@ func main() {
 	log.Println(" ContainerGuard v2.0: Resilient eBPF Runtime Detection & Mitigation")
 	log.Println("=================================================================")
 
-	// 1. Initialize Policy Manager
-	var policyMgr *policy.Manager
-	var activePolicy *policy.Config
-	if _, err := os.Stat(*configPath); err == nil {
-		mgr, err := policy.NewManager(*configPath)
-		if err != nil {
-			log.Printf("[policy] warning: loading policy file %s: %v (falling back to defaults)", *configPath, err)
-			activePolicy = policy.DefaultConfig()
-		} else {
-			policyMgr = mgr
-			activePolicy = mgr.Get()
-			log.Printf("[policy] Loaded configuration from %s (%d rules active)", *configPath, len(activePolicy.Rules))
-			policyMgr.StartSignalReloader()
-			defer policyMgr.Close()
-		}
-	} else {
-		activePolicy = policy.DefaultConfig()
+	// 1. Initialize Policy Manager (fail-closed on invalid configuration)
+	policyMgr, activePolicy, auditLocked, err := loadAndValidatePolicy(
+		*configPath, *mitigationMode, *eventsLog, *alertsLog, *mitigationsLog, *ringbufSizeKB, *pendingTTL,
+	)
+	if err != nil {
+		log.Fatalf("[policy] %v", err)
 	}
-
-	// Apply CLI overrides to policy if provided
-	if *mitigationMode != "" {
-		activePolicy.Mitigation.Mode = *mitigationMode
-	}
-	if *eventsLog != "" {
-		activePolicy.Export.JSONL.EventsLog = *eventsLog
-	}
-	if *alertsLog != "" {
-		activePolicy.Export.JSONL.AlertsLog = *alertsLog
-	}
-	if *mitigationsLog != "" {
-		activePolicy.Export.JSONL.MitigationsLog = *mitigationsLog
-	}
-	if *ringbufSizeKB != 16384 {
-		activePolicy.Daemon.RingbufSizeKB = *ringbufSizeKB
-	}
-	if *pendingTTL != 2*time.Second {
-		activePolicy.Daemon.PendingTTL = *pendingTTL
+	if policyMgr != nil {
+		policyMgr.StartSignalReloader()
+		defer policyMgr.Close()
 	}
 
 	// 2. Initialize Telemetry Accounting
 	accounting := &telemetry.TelemetryAccounting{}
 
-	// 3. Initialize Multi-Sink Exporter (JSONL, Prometheus metrics, Webhook)
+	// 3. Initialize Single-Writer Multi-Sink Exporter (JSONL, SQLite WAL, Prometheus metrics, Webhook)
 	exporter, err := export.NewMultiSinkExporter(activePolicy.Export, accounting)
 	if err != nil {
-		log.Printf("[export] warning: initializing multi-sink exporter: %v", err)
-	} else {
-		defer exporter.Close()
-		if err := exporter.StartPrometheusServer(ctx); err != nil {
-			log.Printf("[export] warning: starting Prometheus exporter: %v", err)
-		} else if activePolicy.Export.Prometheus.Enabled {
-			log.Printf("[export] Prometheus metrics listening on %s%s",
-				activePolicy.Export.Prometheus.ListenAddr, activePolicy.Export.Prometheus.Path)
-		}
+		log.Fatalf("[export] failed initializing multi-sink exporter: %v", err)
 	}
-
-	// Legacy Storage fallback (for backward compatibility)
-	store, _ := storage.NewStorage(*eventsLog, *alertsLog)
-	if store != nil {
-		defer store.Close()
+	defer func() {
+		if closeErr := exporter.Close(); closeErr != nil {
+			log.Printf("[export] warning: closing exporter: %v", closeErr)
+		}
+	}()
+	if err := exporter.StartPrometheusServer(ctx); err != nil {
+		log.Printf("[export] warning: starting Prometheus exporter: %v", err)
+	} else if activePolicy.Export.Prometheus.Enabled {
+		log.Printf("[export] Prometheus metrics listening on %s%s",
+			activePolicy.Export.Prometheus.ListenAddr, activePolicy.Export.Prometheus.Path)
 	}
 
 	// 4. Initialize Mitigation Engine
@@ -146,14 +198,8 @@ func main() {
 	detectionEngine := detection.NewEngine(lineageTracker)
 	detectionEngine.ConfigureFromPolicy(activePolicy)
 
-	// Hook policy reloads dynamically to update rules & mitigation settings
-	if policyMgr != nil {
-		policyMgr.OnReload(func(oldCfg, newCfg *policy.Config) {
-			log.Printf("[policy] Hot-reloading active rules and containment parameters...")
-			detectionEngine.ConfigureFromPolicy(newCfg)
-			mitigEngine.SetConfig(newCfg.Mitigation)
-		})
-	}
+	// Hook policy reloads dynamically while preserving startup audit lock
+	registerPolicyReloadHook(policyMgr, detectionEngine, mitigEngine, auditLocked)
 
 	// 10. Initialize TUI Monitor
 	var liveMon *tui.LiveMonitor
@@ -185,7 +231,7 @@ func main() {
 			case <-ticker.C:
 				snap := accounting.Snapshot()
 				if liveMon != nil {
-					liveMon.Render(snap, activePolicy.Mitigation.Mode)
+					liveMon.Render(snap, mitigEngine.Mode())
 				} else {
 					metricsJSON, _ := json.Marshal(snap)
 					log.Printf("[METRICS] %s", string(metricsJSON))
@@ -223,20 +269,16 @@ func main() {
 					lineageTracker.RecordExec(event)
 					alerts := detectionEngine.Evaluate(event)
 					for _, alert := range alerts {
-						if store != nil {
-							_ = store.WriteAlert(alert)
-						}
-						if exporter != nil {
-							_ = exporter.ExportAlert(alert)
+						if err := exporter.ExportAlert(alert); err != nil {
+							log.Printf("[export] error persisting alert %s during drain: %v", alert.ID, err)
 						}
 					}
-					if store != nil {
-						_ = store.WriteEvent(event)
+					if err := exporter.ExportEvent(event); err != nil {
+						log.Printf("[export] error persisting event seq=%d during drain: %v", event.SeqNum, err)
+						accounting.ProcessingFailures.Add(1)
+					} else {
+						accounting.EventsProcessed.Add(1)
 					}
-					if exporter != nil {
-						_ = exporter.ExportEvent(event)
-					}
-					accounting.EventsProcessed.Add(1)
 				case <-drainTimeout:
 					log.Println("[containerguard] Drain deadline elapsed during shutdown.")
 					break drainLoop
@@ -291,22 +333,19 @@ func main() {
 						alert.Severity, alert.RuleID, alert.Title, event.ContainerName, event.Filename, alert.MitigationAction)
 				}
 
-				// Execute Active Runtime Containment
+				// Execute Active Runtime Containment (fail-closed / audit-safe)
 				mitigRec := mitigEngine.Execute(alert)
 				if mitigRec != nil {
 					if liveMon != nil {
 						liveMon.RecordMitigation(mitigRec)
 					}
-					if exporter != nil {
-						_ = exporter.ExportMitigation(mitigRec)
+					if err := exporter.ExportMitigation(mitigRec); err != nil {
+						log.Printf("[export] error persisting mitigation %s: %v", mitigRec.ID, err)
 					}
 				}
 
-				if store != nil {
-					_ = store.WriteAlert(alert)
-				}
-				if exporter != nil {
-					_ = exporter.ExportAlert(alert)
+				if err := exporter.ExportAlert(alert); err != nil {
+					log.Printf("[export] error persisting alert %s: %v", alert.ID, err)
 				}
 			}
 
@@ -314,14 +353,12 @@ func main() {
 			if liveMon == nil {
 				fmt.Println(event.String())
 			}
-			if store != nil {
-				_ = store.WriteEvent(event)
+			if err := exporter.ExportEvent(event); err != nil {
+				log.Printf("[export] error persisting event seq=%d: %v", event.SeqNum, err)
+				accounting.ProcessingFailures.Add(1)
+			} else {
+				accounting.EventsProcessed.Add(1)
 			}
-			if exporter != nil {
-				_ = exporter.ExportEvent(event)
-			}
-
-			accounting.EventsProcessed.Add(1)
 		}
 	}
 }

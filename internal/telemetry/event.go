@@ -397,6 +397,9 @@ type TelemetryAccounting struct {
 	ReorderedEvents               atomic.Uint64
 	EventsProcessed               atomic.Uint64
 	ProcessingFailures            atomic.Uint64
+	PersistenceAttempted          atomic.Uint64
+	PersistenceSucceeded          atomic.Uint64
+	PersistenceFailed             atomic.Uint64
 
 	// Kernel-side metrics read from BPF maps
 	KernelHookInvocations  atomic.Uint64
@@ -427,6 +430,9 @@ type MetricsSnapshot struct {
 	ReorderedEvents               uint64    `json:"reordered_events"`
 	EventsProcessed               uint64    `json:"events_processed"`
 	ProcessingFailures            uint64    `json:"processing_failures"`
+	PersistenceAttempted          uint64    `json:"persistence_attempted"`
+	PersistenceSucceeded          uint64    `json:"persistence_succeeded"`
+	PersistenceFailed             uint64    `json:"persistence_failed"`
 	KernelDropRatePercent         float64   `json:"kernel_drop_rate_pct"`
 	UserspaceLossCount            uint64    `json:"userspace_loss_count"`
 }
@@ -469,6 +475,9 @@ func (t *TelemetryAccounting) Snapshot() MetricsSnapshot {
 		ReorderedEvents:               t.ReorderedEvents.Load(),
 		EventsProcessed:               t.EventsProcessed.Load(),
 		ProcessingFailures:            t.ProcessingFailures.Load(),
+		PersistenceAttempted:          t.PersistenceAttempted.Load(),
+		PersistenceSucceeded:          t.PersistenceSucceeded.Load(),
+		PersistenceFailed:             t.PersistenceFailed.Load(),
 		KernelDropRatePercent:         dropRate,
 		UserspaceLossCount:            lossCount,
 	}

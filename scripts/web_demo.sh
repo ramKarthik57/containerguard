@@ -80,23 +80,23 @@ for c in cg-test-a cg-test-b-event-test; do
     fi
 done
 
-# Ensure binaries are built
-if [[ ! -f "${ROOT_DIR}/bin/containerguard" ]] || [[ ! -f "${ROOT_DIR}/bin/cg-web" ]]; then
-    echo -e "${C_DIM}Compiling project binaries...${C_RESET}"
-    (cd "${ROOT_DIR}" && bash scripts/build.sh && go build -o bin/cg-web ./cmd/cg-web)
-fi
+# Build fresh hardened binaries into isolated build/ directory
+echo -e "${C_DIM}Compiling hardened project binaries into build/...${C_RESET}"
+(cd "${ROOT_DIR}" && bash scripts/build.sh && go build -o build/bin/cg-web ./cmd/cg-web)
 
 banner
 
 # Check if daemon is already running
-EXISTING_PID=$(pgrep -f "bin/containerguard" | head -n 1 || true)
+EXISTING_PID=$(pgrep -f "build/bin/containerguard|bin/containerguard" | head -n 1 || true)
 if [[ -n "${EXISTING_PID}" ]]; then
     echo -e "${C_GREEN}[OK] ContainerGuard eBPF daemon already running (PID: ${EXISTING_PID})${C_RESET}"
     DAEMON_PID=""
 else
-    echo -e "${C_CYAN}[+] Starting ContainerGuard eBPF daemon...${C_RESET}"
-    ${SUDO} "${ROOT_DIR}/bin/containerguard" \
+    echo -e "${C_CYAN}[+] Starting ContainerGuard eBPF daemon (audit mode)...${C_RESET}"
+    ${SUDO} "${ROOT_DIR}/build/bin/containerguard" \
+        -bpf "${ROOT_DIR}/build/bpf/execve_events.o" \
         -config "${ROOT_DIR}/configs/containerguard.yaml" \
+        -mode "audit" \
         -events-log "${ROOT_DIR}/docs/evidence/exec_paths_events.jsonl" \
         -alerts-log "${ROOT_DIR}/docs/evidence/exec_paths_alerts.jsonl" \
         -mitigations-log "${ROOT_DIR}/docs/evidence/exec_paths_mitigations.jsonl" \
@@ -105,7 +105,7 @@ else
     
     # Wait for Prometheus
     tries=0
-    while ! curl -s http://localhost:9115/metrics >/dev/null 2>&1; do
+    while ! curl -s http://127.0.0.1:9115/metrics >/dev/null 2>&1; do
         sleep 0.5
         tries=$((tries + 1))
         if [[ $tries -gt 15 ]]; then
@@ -116,12 +116,13 @@ else
     echo -e "${C_GREEN}[PASS] eBPF daemon attached to kernel hooks (PID: ${DAEMON_PID})${C_RESET}"
 fi
 
-# Launch Web Server
-echo -e "${C_CYAN}[+] Starting ContainerGuard Web Server on port ${PORT}...${C_RESET}"
-${SUDO} "${ROOT_DIR}/bin/cg-web" \
+# Launch Web Server (loopback read-only mode by default)
+echo -e "${C_CYAN}[+] Starting ContainerGuard Web Server on 127.0.0.1:${PORT} (read-only mode)...${C_RESET}"
+${SUDO} "${ROOT_DIR}/build/bin/cg-web" \
+    -bind "127.0.0.1" \
     -port "${PORT}" \
     -root "${ROOT_DIR}" \
-    -metrics-url "http://localhost:9115/metrics" \
+    -metrics-url "http://127.0.0.1:9115/metrics" \
     -db "docs/evidence/containerguard_evidence.db" \
     -config "configs/containerguard.yaml" &
 WEB_PID=$!

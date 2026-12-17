@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,9 +126,9 @@ func TestMultiSinkExporter(t *testing.T) {
 }
 
 func TestWebhookDispatch(t *testing.T) {
-	received := false
+	var received atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received = true
+		received.Store(true)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -154,8 +155,153 @@ func TestWebhookDispatch(t *testing.T) {
 	_ = exporter.ExportAlert(al)
 
 	// Wait up to 500ms for async webhook
-	time.Sleep(100 * time.Millisecond)
-	if !received {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if received.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !received.Load() {
 		t.Errorf("Webhook was not received by test server")
+	}
+}
+
+func TestExportSingleWriterNoDuplicates(t *testing.T) {
+	tmpDir := t.TempDir()
+	evLog := filepath.Join(tmpDir, "events.jsonl")
+	alLog := filepath.Join(tmpDir, "alerts.jsonl")
+	mtLog := filepath.Join(tmpDir, "mitigations.jsonl")
+	dbPath := filepath.Join(tmpDir, "evidence.db")
+
+	acc := &telemetry.TelemetryAccounting{}
+	cfg := policy.ExportConfig{
+		JSONL: policy.JSONLExportConfig{
+			EventsLog:      evLog,
+			AlertsLog:      alLog,
+			MitigationsLog: mtLog,
+		},
+		SQLite: policy.SQLiteExportConfig{
+			Enabled: true,
+			Path:    dbPath,
+		},
+	}
+
+	exporter, err := NewMultiSinkExporter(cfg, acc)
+	if err != nil {
+		t.Fatalf("NewMultiSinkExporter failed: %v", err)
+	}
+	defer exporter.Close()
+
+	const n = 5
+	for i := 1; i <= n; i++ {
+		ev := &telemetry.SecurityEvent{
+			SeqNum:        uint64(i),
+			Filename:      "/bin/date",
+			Comm:          "date",
+			ContainerID:   "cont-1",
+			ContainerName: "cg-lab-1",
+			CapturedAt:    time.Now(),
+			State:         telemetry.AttributionResolved,
+		}
+		if err := exporter.ExportEvent(ev); err != nil {
+			t.Fatalf("ExportEvent %d failed: %v", i, err)
+		}
+		al := &detection.Alert{
+			ID:        "ALERT-" + string(rune('0'+i)),
+			RuleID:    "CG-RULE-003",
+			Severity:  detection.SeverityMedium,
+			Title:     "Test",
+			Timestamp: time.Now(),
+			Event:     ev,
+		}
+		if err := exporter.ExportAlert(al); err != nil {
+			t.Fatalf("ExportAlert %d failed: %v", i, err)
+		}
+		rec := &mitigation.Record{
+			ID:          "MIT-" + string(rune('0'+i)),
+			AlertID:     al.ID,
+			RuleID:      al.RuleID,
+			ActionTaken: mitigation.ActionAlert,
+			Mode:        "audit",
+			Success:     true,
+			Message:     "Audit",
+			Timestamp:   time.Now(),
+		}
+		if err := exporter.ExportMitigation(rec); err != nil {
+			t.Fatalf("ExportMitigation %d failed: %v", i, err)
+		}
+	}
+
+	for _, path := range []string{evLog, alLog, mtLog} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile %s failed: %v", path, err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		if len(lines) != n {
+			t.Errorf("expected exactly %d non-duplicated lines in %s, got %d", n, path, len(lines))
+		}
+	}
+
+	attempted, succeeded, failed := exporter.PersistenceStats()
+	if attempted != 3*n || succeeded != 3*n || failed != 0 {
+		t.Errorf("unexpected persistence stats: attempted=%d succeeded=%d failed=%d", attempted, succeeded, failed)
+	}
+	if acc.PersistenceAttempted.Load() != 3*n || acc.PersistenceFailed.Load() != 0 {
+		t.Errorf("TelemetryAccounting persistence counters mismatch: %+v", acc.Snapshot())
+	}
+}
+
+func TestExportSurfacesWriteErrorsAndCountsFailures(t *testing.T) {
+	tmpDir := t.TempDir()
+	evLog := filepath.Join(tmpDir, "events.jsonl")
+	alLog := filepath.Join(tmpDir, "alerts.jsonl")
+	mtLog := filepath.Join(tmpDir, "mitigations.jsonl")
+	dbPath := filepath.Join(tmpDir, "evidence.db")
+
+	acc := &telemetry.TelemetryAccounting{}
+	exporter, err := NewMultiSinkExporter(policy.ExportConfig{
+		JSONL: policy.JSONLExportConfig{
+			EventsLog:      evLog,
+			AlertsLog:      alLog,
+			MitigationsLog: mtLog,
+		},
+		SQLite: policy.SQLiteExportConfig{
+			Enabled: true,
+			Path:    dbPath,
+		},
+	}, acc)
+	if err != nil {
+		t.Fatalf("NewMultiSinkExporter failed: %v", err)
+	}
+
+	// Close underlying sinks prematurely to force real I/O + SQLite write failures
+	if err := exporter.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	ev := &telemetry.SecurityEvent{SeqNum: 1, Filename: "/bin/ls", CapturedAt: time.Now()}
+	if err := exporter.ExportEvent(ev); err == nil {
+		t.Errorf("expected ExportEvent on closed sink to return an error")
+	}
+	if err := exporter.ExportAlert(&detection.Alert{ID: "A1", RuleID: "CG-RULE-001", Severity: detection.SeverityCritical, Event: ev}); err == nil {
+		t.Errorf("expected ExportAlert on closed sink to return an error")
+	}
+	if err := exporter.ExportMitigation(&mitigation.Record{ID: "M1", ActionTaken: mitigation.ActionAlert}); err == nil {
+		t.Errorf("expected ExportMitigation on closed sink to return an error")
+	}
+
+	attempted, succeeded, failed := exporter.PersistenceStats()
+	if attempted != 3 || succeeded != 0 || failed != 3 {
+		t.Errorf("expected attempted=3 succeeded=0 failed=3, got %d/%d/%d", attempted, succeeded, failed)
+	}
+
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	w := httptest.NewRecorder()
+	exporter.handlePrometheusMetrics(w, req)
+	body := w.Body.String()
+	if !strings.Contains(body, "containerguard_persistence_failed_total 3") {
+		t.Errorf("expected Prometheus metrics to expose persistence failure count, got:\n%s", body)
 	}
 }
