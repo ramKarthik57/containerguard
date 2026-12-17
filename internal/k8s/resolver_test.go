@@ -228,6 +228,7 @@ func TestK8sMultiWorkerMultiTenantLifecycleAndNoGuessing(t *testing.T) {
 
 	cidBetaRestarted := "bbbb222222222222222222222222222222222222222222222222222222222222"
 	inoBetaRestarted, _ := makePodCgroupDir(t, cgRoot, node2Docker, uidBeta, cidBetaRestarted)
+	_, _ = dirAlpha1, dirBeta
 
 	api.mu.Lock()
 	api.pods[0] = PodInfo{
