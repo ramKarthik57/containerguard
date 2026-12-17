@@ -36,6 +36,15 @@ type JSONLExportConfig struct {
 	EventsLog      string `yaml:"events_log"`
 	AlertsLog      string `yaml:"alerts_log"`
 	MitigationsLog string `yaml:"mitigations_log"`
+	ResourcesLog   string `yaml:"resources_log"`
+}
+
+// ResourceConfig configures read-only cgroup v2 CPU, memory, I/O, and PSI telemetry sampling.
+type ResourceConfig struct {
+	Enabled    bool          `yaml:"enabled"`
+	Interval   time.Duration `yaml:"interval"`
+	RunID      string        `yaml:"run_id"`
+	CgroupRoot string        `yaml:"cgroup_root"`
 }
 
 // PrometheusConfig defines Prometheus metrics server configuration.
@@ -112,6 +121,7 @@ type Config struct {
 	Mitigation MitigationConfig `yaml:"mitigation"`
 	Export     ExportConfig     `yaml:"export"`
 	Kubernetes KubernetesConfig `yaml:"kubernetes"`
+	Resource   ResourceConfig   `yaml:"resource"`
 	Rules      []RuleDefinition `yaml:"rules"`
 }
 
@@ -138,6 +148,7 @@ func DefaultConfig() *Config {
 				EventsLog:      "exec_paths_events.jsonl",
 				AlertsLog:      "exec_paths_alerts.jsonl",
 				MitigationsLog: "exec_paths_mitigations.jsonl",
+				ResourcesLog:   "",
 			},
 			SQLite: SQLiteExportConfig{
 				Enabled: true,
@@ -171,6 +182,11 @@ func DefaultConfig() *Config {
 			},
 			TenantNamespaceMap:    map[string]string{},
 			AllowPodLabelFallback: false,
+		},
+		Resource: ResourceConfig{
+			Enabled:    false,
+			Interval:   1 * time.Second,
+			CgroupRoot: "/sys/fs/cgroup",
 		},
 		Rules: nil,
 	}
@@ -269,6 +285,9 @@ func Validate(cfg *Config) error {
 	}
 	if cfg.Daemon.MetricsInterval <= 0 {
 		return fmt.Errorf("daemon.metrics_interval must be positive")
+	}
+	if cfg.Resource.Enabled && cfg.Resource.Interval <= 0 {
+		return fmt.Errorf("resource.interval must be positive when resource telemetry is enabled")
 	}
 
 	switch cfg.Mitigation.Mode {

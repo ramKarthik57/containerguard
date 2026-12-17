@@ -61,6 +61,29 @@ func (r *ContainerResolver) SetHostRootCgroup(cgroup uint64) {
 	r.hostRootCgroup = cgroup
 }
 
+// ActiveContainers returns a snapshot of currently tracked active Docker containers.
+func (r *ContainerResolver) ActiveContainers() []ContainerInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]ContainerInfo, 0, len(r.byCgroup))
+	for _, info := range r.byCgroup {
+		if info.ID == "" || info.CgroupID == 0 || info.CgroupPath == "" {
+			continue
+		}
+		if info.Runtime == "" {
+			info.Runtime = "docker"
+		}
+		if info.AttributionSource == "" {
+			info.AttributionSource = "docker_engine"
+		}
+		if info.AttributionConfidence == "" {
+			info.AttributionConfidence = "exact"
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
 func getRootCgroupInode() (uint64, error) {
 	info, err := os.Stat("/sys/fs/cgroup")
 	if err != nil {

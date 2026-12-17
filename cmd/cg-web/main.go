@@ -44,15 +44,16 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	mu         sync.RWMutex
-	db         *sql.DB
-	clients    map[chan []byte]bool
-	clientMu   sync.Mutex
-	lastScrape map[string]float64
-	lastStatus []byte
-	simSem     chan struct{}
-	hasK8sCols bool
+	cfg              Config
+	mu               sync.RWMutex
+	db               *sql.DB
+	clients          map[chan []byte]bool
+	clientMu         sync.Mutex
+	lastScrape       map[string]float64
+	lastStatus       []byte
+	simSem           chan struct{}
+	hasK8sCols       bool
+	hasResourceTable bool
 }
 
 type StatusResponse struct {
@@ -241,6 +242,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/alerts", s.handleAlerts)
 	mux.HandleFunc("/api/mitigations", s.handleMitigations)
+	mux.HandleFunc("/api/resources", s.handleResources)
 	mux.HandleFunc("/api/stream", s.handleSSE)
 	mux.HandleFunc("/api/query", s.handleSQLQuery)
 	mux.HandleFunc("/api/action/simulate", s.requireOperatorAuth(s.handleSimulate))
@@ -317,9 +319,16 @@ func (s *Server) initDB() {
 		if err == nil {
 			s.db = db
 			s.hasK8sCols = s.detectK8sColumns(db)
-			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s (k8s_schema=%v)", s.cfg.DBPath, s.hasK8sCols)
+			s.hasResourceTable = s.detectTableExists(db, "resource_samples")
+			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s (k8s_schema=%v, resource_table=%v)", s.cfg.DBPath, s.hasK8sCols, s.hasResourceTable)
 		}
 	}
+}
+
+func (s *Server) detectTableExists(db *sql.DB, tableName string) bool {
+	var name string
+	err := db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", tableName).Scan(&name)
+	return err == nil && name == tableName
 }
 
 func (s *Server) detectK8sColumns(db *sql.DB) bool {
@@ -939,6 +948,7 @@ var allowlistedPresets = map[string]string{
 	"events":      "SELECT seq_num, comm, filename, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
 	"summary":     "SELECT rule_id, severity, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity ORDER BY total DESC LIMIT ?",
 	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
+	"resources":   "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
 }
 
 var allowlistedK8sPresets = map[string]string{
@@ -947,6 +957,119 @@ var allowlistedK8sPresets = map[string]string{
 	"events":      "SELECT seq_num, comm, filename, runtime, node_name, namespace, pod_name, tenant, state, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
 	"summary":     "SELECT rule_id, severity, COALESCE(NULLIF(tenant,''),'-') AS tenant, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity, tenant ORDER BY total DESC LIMIT ?",
 	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
+	"resources":   "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
+}
+
+func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.db == nil {
+		s.initDB()
+	}
+	if s.db == nil || !s.hasResourceTable {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"available": false,
+			"samples":   []interface{}{},
+			"tenants":   []string{},
+			"pods":      []string{},
+		})
+		return
+	}
+
+	limit := 50
+	if l := strings.TrimSpace(r.URL.Query().Get("limit")); l != "" {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed >= 1 && parsed <= 200 {
+			limit = parsed
+		}
+	}
+
+	tenantFilter := strings.TrimSpace(r.URL.Query().Get("tenant"))
+	nsFilter := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	podFilter := strings.TrimSpace(r.URL.Query().Get("pod"))
+	containerFilter := strings.TrimSpace(r.URL.Query().Get("container_id"))
+
+	var clauses []string
+	var args []interface{}
+	if tenantFilter != "" {
+		clauses = append(clauses, "tenant = ?")
+		args = append(args, tenantFilter)
+	}
+	if nsFilter != "" {
+		clauses = append(clauses, "namespace = ?")
+		args = append(args, nsFilter)
+	}
+	if podFilter != "" {
+		clauses = append(clauses, "pod_name = ?")
+		args = append(args, podFilter)
+	}
+	if containerFilter != "" {
+		clauses = append(clauses, "container_id = ?")
+		args = append(args, containerFilter)
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = "WHERE " + strings.Join(clauses, " AND ")
+	}
+	args = append(args, limit)
+
+	query := "SELECT raw_json FROM resource_samples " + whereSQL + " ORDER BY sequence DESC LIMIT ?"
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		http.Error(w, "Resource query error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	var samples []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if scanErr := rows.Scan(&raw); scanErr == nil && len(raw) > 0 {
+			samples = append(samples, json.RawMessage(raw))
+		}
+	}
+	if samples == nil {
+		samples = []json.RawMessage{}
+	}
+
+	tenants := s.distinctResourceColumn("tenant")
+	pods := s.distinctResourceColumn("pod_name")
+
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"available": true,
+		"count":     len(samples),
+		"samples":   samples,
+		"tenants":   tenants,
+		"pods":      pods,
+	})
+}
+
+func (s *Server) distinctResourceColumn(col string) []string {
+	var q string
+	switch col {
+	case "tenant":
+		q = "SELECT DISTINCT tenant FROM resource_samples WHERE tenant != '' ORDER BY tenant ASC"
+	case "pod_name":
+		q = "SELECT DISTINCT pod_name FROM resource_samples WHERE pod_name != '' ORDER BY pod_name ASC"
+	default:
+		return []string{}
+	}
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err == nil && v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {

@@ -141,14 +141,35 @@ func (r *K8sResolver) SharedKernel() SharedKernelStatus {
 	return r.sharedKernel
 }
 
-// CanonicalContainers returns one canonical ContainerInfo per active container, excluding descendant sub-cgroups
-// so downstream resource sampling cannot double-count nested cgroups.
+// CanonicalContainers returns fresh, verified canonical ContainerInfo records (one per active container),
+// excluding descendant sub-cgroups and returning nil when Kubernetes metadata is stale, expired, or unreachable.
 func (r *K8sResolver) CanonicalContainers() []container.ContainerInfo {
+	now := r.nowFn()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if !r.isMetadataFreshLocked(now) {
+		return nil
+	}
 	out := make([]container.ContainerInfo, 0, len(r.byContainerID))
 	for _, rec := range r.byContainerID {
+		if rec.Info.ID == "" || rec.Info.CgroupID == 0 || rec.Info.CgroupPath == "" || rec.Info.PodUID == "" {
+			continue
+		}
+		if rec.Info.IsStale {
+			continue
+		}
 		out = append(out, rec.Info)
+	}
+	return out
+}
+
+// KnownNodeContainerIDs returns the Docker container IDs of managed kind nodes on a nested host.
+func (r *K8sResolver) KnownNodeContainerIDs() map[string]bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]bool, len(r.kindNodeNames))
+	for id := range r.kindNodeNames {
+		out[id] = true
 	}
 	return out
 }

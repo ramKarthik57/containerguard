@@ -7,8 +7,17 @@ export PATH="/home/ram/.local/bin:$PATH"
 
 KUBECONFIG_PATH="/home/ram/.kube/containerguard-g1.kubeconfig"
 RUN_ID="${CG_RUN_ID:-run_$(date -u +%Y%m%dT%H%M%SZ)_$$}"
+if ! echo "$RUN_ID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$' || echo "$RUN_ID" | grep -q '\.\.'; then
+  echo "ERROR: invalid unsafe CG_RUN_ID='$RUN_ID'" >&2
+  exit 1
+fi
 OUT_DIR="docs/evidence/gate_g1/runs/${RUN_ID}"
-mkdir -p "$OUT_DIR"
+if [ -e "$OUT_DIR" ]; then
+  echo "ERROR: refusing to reuse existing run directory '$OUT_DIR'" >&2
+  exit 1
+fi
+mkdir -p docs/evidence/gate_g1/runs
+mkdir "$OUT_DIR"
 
 export KUBECONFIG="$KUBECONFIG_PATH"
 

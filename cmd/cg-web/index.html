@@ -301,6 +301,42 @@
       </div>
     </div>
 
+    <!-- Section 4b: Resource Telemetry & Pressure Stall Information (Gate G2) -->
+    <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">Workload Resource Telemetry &amp; PSI (CPU, Memory, I/O, Pressure)</h3>
+          <p class="text-xs text-slate-500">Read-only cgroup v2 utilization, throttling, I/O throughput, and PSI windows per canonical container.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="res-filter-tenant" onchange="fetchResources()" class="text-xs px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
+            <option value="">All Tenants</option>
+          </select>
+          <select id="res-filter-pod" onchange="fetchResources()" class="text-xs px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
+            <option value="">All Pods</option>
+          </select>
+          <button onclick="fetchResources()" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Refresh</button>
+        </div>
+      </div>
+      <div class="overflow-x-auto mt-4">
+        <table class="w-full text-left text-xs">
+          <thead>
+            <tr class="border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider font-mono">
+              <th class="pb-2.5 px-3">Workload / Tenant</th>
+              <th class="pb-2.5 px-3">CPU &amp; Throttling</th>
+              <th class="pb-2.5 px-3">Memory / Limit</th>
+              <th class="pb-2.5 px-3">I/O Read / Write</th>
+              <th class="pb-2.5 px-3">PSI (CPU / MEM / I/O avg10)</th>
+              <th class="pb-2.5 px-3">Sample State</th>
+            </tr>
+          </thead>
+          <tbody id="resources-body" class="divide-y divide-slate-100 font-mono text-slate-700">
+            <tr><td colspan="6" class="py-6 text-center text-slate-400 font-sans">Awaiting resource telemetry samples...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Section 5: Bounded Allowlisted Evidence Explorer -->
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
@@ -322,6 +358,7 @@
           <button onclick="runPreset('mitigations')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Mitigations</button>
           <button onclick="runPreset('events')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Events</button>
           <button onclick="runPreset('k8s_tenants')" class="text-xs px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium transition">K8s Tenants</button>
+          <button onclick="runPreset('resources')" class="text-xs px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium transition">Resources</button>
           <button onclick="runPreset('summary')" class="text-xs px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition">Rule Summary</button>
         </div>
       </div>
@@ -670,15 +707,100 @@
       }
     }
 
+    function fmtPsiPart(label, p) {
+      if (!p || p.status !== 'available' || !p.some) {
+        const st = (p && p.status) ? p.status : 'unavailable';
+        return `<span class="text-amber-700">${escapeHtml(label)}:${escapeHtml(st)}</span>`;
+      }
+      return `<span class="text-slate-700">${escapeHtml(label)}:${Number(p.some.avg10).toFixed(2)}%</span>`;
+    }
+
+    function updateFilterSelect(selId, items, defaultLabel) {
+      const sel = document.getElementById(selId);
+      if (!sel) return;
+      const prev = sel.value;
+      const opts = [`<option value="">${escapeHtml(defaultLabel)}</option>`]
+        .concat((items || []).map(v => `<option value="${escapeHtml(v)}"${v === prev ? ' selected' : ''}>${escapeHtml(v)}</option>`));
+      sel.innerHTML = opts.join('');
+    }
+
+    async function fetchResources() {
+      try {
+        const tenant = document.getElementById('res-filter-tenant')?.value || '';
+        const pod = document.getElementById('res-filter-pod')?.value || '';
+        const params = new URLSearchParams({limit: '60'});
+        if (tenant) params.set('tenant', tenant);
+        if (pod) params.set('pod', pod);
+        const res = await fetch('/api/resources?' + params.toString());
+        if (!res.ok) return;
+        const data = await res.json();
+        updateFilterSelect('res-filter-tenant', data.tenants, 'All Tenants');
+        updateFilterSelect('res-filter-pod', data.pods, 'All Pods');
+
+        const tbody = document.getElementById('resources-body');
+        if (!data.available || !Array.isArray(data.samples) || !data.samples.length) {
+          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-slate-400 font-sans">No resource telemetry samples recorded yet.</td></tr>';
+          return;
+        }
+        // Show latest sample per container_id cleanly
+        const latestByCid = new Map();
+        for (const s of data.samples) {
+          if (!latestByCid.has(s.container_id)) {
+            latestByCid.set(s.container_id, s);
+          }
+        }
+        const rows = Array.from(latestByCid.values());
+        tbody.innerHTML = rows.map(s => {
+          const cpu = s.cpu || {};
+          const mem = s.memory || {};
+          const io = s.io || {};
+          const cpuQuota = cpu.unlimited_quota ? 'unlimited' : (cpu.quota_utilization_pct != null ? `${Number(cpu.quota_utilization_pct).toFixed(1)}% quota` : '-');
+          const cpuCell = cpu.status === 'available'
+            ? `${Number(cpu.cores_consumed || 0).toFixed(4)} cores (${cpuQuota}) &bull; thr=${cpu.nr_throttled || 0}`
+            : `<span class="text-amber-700">${escapeHtml(cpu.status || 'unavailable')}</span>`;
+          const memUsedMB = (Number(mem.current_bytes || 0) / 1048576).toFixed(2);
+          const memLimStr = mem.unlimited_max ? 'unlimited' : `${(Number(mem.max_bytes || 0) / 1048576).toFixed(0)} MiB`;
+          const memCell = mem.status === 'available'
+            ? `${memUsedMB} / ${memLimStr}`
+            : `<span class="text-amber-700">${escapeHtml(mem.status || 'unavailable')}</span>`;
+          const ioCell = io.status === 'available'
+            ? `R ${(Number(io.read_bytes_per_sec || 0) / 1024).toFixed(1)} KB/s | W ${(Number(io.write_bytes_per_sec || 0) / 1024).toFixed(1)} KB/s`
+            : `<span class="text-amber-700">${escapeHtml(io.status || 'unavailable')}</span>`;
+          const psiCell = `${fmtPsiPart('C', s.cpu_pressure)} &bull; ${fmtPsiPart('M', s.memory_pressure)} &bull; ${fmtPsiPart('I', s.io_pressure)}`;
+          const staleNote = !s.is_delta_valid ? 'baseline/reset' : 'delta-ok';
+          const badgeCls = (s.attribution_confidence === 'stale' || s.cpu?.status !== 'available')
+            ? 'bg-amber-100 text-amber-800 border-amber-200'
+            : 'bg-emerald-100 text-emerald-800 border-emerald-200';
+          return `
+            <tr class="hover:bg-slate-50 transition">
+              <td class="py-2.5 px-3">
+                <div class="font-semibold text-slate-900">${escapeHtml(s.container_name || s.container_id?.substring(0, 12))}</div>
+                <div class="text-[10px] text-indigo-700">Tenant=${escapeHtml(s.tenant || 'UNMAPPED')} &bull; Node=${escapeHtml(s.node_name || s.runtime || 'docker')}</div>
+              </td>
+              <td class="py-2.5 px-3">${cpuCell}</td>
+              <td class="py-2.5 px-3">${memCell}</td>
+              <td class="py-2.5 px-3">${ioCell}</td>
+              <td class="py-2.5 px-3">${psiCell}</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${escapeHtml(staleNote)} (${escapeHtml(formatTime(s.timestamp))})</span></td>
+            </tr>
+          `;
+        }).join('');
+      } catch (e) {
+        console.error("fetchResources error", e);
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       setupSSE();
       fetchEvents();
       fetchAlerts();
       fetchMitigations();
+      fetchResources();
       fetchStatus();
       setInterval(fetchEvents, 3000);
       setInterval(fetchAlerts, 3000);
       setInterval(fetchMitigations, 3000);
+      setInterval(fetchResources, 3000);
     });
   </script>
 </body>

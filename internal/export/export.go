@@ -16,6 +16,7 @@ import (
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/policy"
+	"cg-smoke-test/internal/resource"
 	"cg-smoke-test/internal/storage"
 	"cg-smoke-test/internal/telemetry"
 )
@@ -25,11 +26,17 @@ type MetricsProvider interface {
 	Snapshot() telemetry.MetricsSnapshot
 }
 
+// ResourceMetricsProvider exposes Gate G2 resource sampler counters to Prometheus cleanly.
+type ResourceMetricsProvider interface {
+	SnapshotAccounting() resource.SamplerAccounting
+}
+
 // MultiSinkExporter coordinates writing to JSONL files, Prometheus metrics, and webhooks.
 type MultiSinkExporter struct {
 	mu                   sync.Mutex
 	cfg                  policy.ExportConfig
 	metricsProv          MetricsProvider
+	resourceProv         ResourceMetricsProvider
 	accounting           *telemetry.TelemetryAccounting
 	eventsFile           *os.File
 	alertsFile           *os.File
@@ -118,6 +125,18 @@ func NewMultiSinkExporter(cfg policy.ExportConfig, prov MetricsProvider) (*Multi
 	}
 
 	return e, nil
+}
+
+// SQLite returns the configured SQLiteStorage instance (or nil if SQLite export is disabled).
+func (e *MultiSinkExporter) SQLite() *storage.SQLiteStorage {
+	return e.sqliteStore
+}
+
+// SetResourceMetricsProvider attaches an optional Gate G2 resource sampler for Prometheus exposition.
+func (e *MultiSinkExporter) SetResourceMetricsProvider(rp ResourceMetricsProvider) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resourceProv = rp
 }
 
 // PersistenceStats returns cumulative persistence counters across all sinks.
@@ -435,6 +454,24 @@ func (e *MultiSinkExporter) handlePrometheusMetrics(w http.ResponseWriter, r *ht
 	fmt.Fprintf(w, "# HELP containerguard_attribution_filtered_foreign_node_total Total events filtered by shared-kernel node-cgroup scope or external cluster isolation\n")
 	fmt.Fprintf(w, "# TYPE containerguard_attribution_filtered_foreign_node_total counter\n")
 	fmt.Fprintf(w, "containerguard_attribution_filtered_foreign_node_total %d\n", snap.AttributionFilteredForeign)
+
+	e.mu.Lock()
+	rp := e.resourceProv
+	e.mu.Unlock()
+	if rp != nil {
+		rs := rp.SnapshotAccounting()
+		fmt.Fprintf(w, "\n# HELP containerguard_resource_samples_collected_total Total canonical container resource+PSI samples collected\n")
+		fmt.Fprintf(w, "# TYPE containerguard_resource_samples_collected_total counter\n")
+		fmt.Fprintf(w, "containerguard_resource_samples_collected_total %d\n\n", rs.SamplesCollected)
+
+		fmt.Fprintf(w, "# HELP containerguard_resource_sample_errors_total Total failed container resource sample attempts\n")
+		fmt.Fprintf(w, "# TYPE containerguard_resource_sample_errors_total counter\n")
+		fmt.Fprintf(w, "containerguard_resource_sample_errors_total %d\n\n", rs.SampleErrors)
+
+		fmt.Fprintf(w, "# HELP containerguard_resource_counter_resets_total Total container counter resets or instance transitions\n")
+		fmt.Fprintf(w, "# TYPE containerguard_resource_counter_resets_total counter\n")
+		fmt.Fprintf(w, "containerguard_resource_counter_resets_total %d\n", rs.CounterResets)
+	}
 }
 
 // Close flushes and closes active export files.

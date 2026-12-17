@@ -76,6 +76,33 @@ func (hr *HybridResolver) Updates() <-chan container.MappingUpdate {
 	return hr.updatesChan
 }
 
+// CanonicalContainers returns verified, currently fresh canonical workload targets across Kubernetes
+// and standalone Docker runtimes (excluding kind node containers so pod resource usage is never double-counted).
+func (hr *HybridResolver) CanonicalContainers() []container.ContainerInfo {
+	var out []container.ContainerInfo
+	var excludedDocker map[string]string
+	var managedKindNodes map[string]bool
+
+	if hr.k8s != nil {
+		out = append(out, hr.k8s.CanonicalContainers()...)
+		excludedDocker = hr.k8s.cfg.ExcludedKindNodeIDs
+		managedKindNodes = hr.k8s.KnownNodeContainerIDs()
+	}
+
+	if hr.docker != nil {
+		for _, dInfo := range hr.docker.ActiveContainers() {
+			if excludedDocker != nil && excludedDocker[dInfo.ID] != "" {
+				continue
+			}
+			if managedKindNodes != nil && managedKindNodes[dInfo.ID] {
+				continue
+			}
+			out = append(out, dInfo)
+		}
+	}
+	return out
+}
+
 // Resolve checks Kubernetes/host cgroup attribution alongside Docker Engine attribution.
 func (hr *HybridResolver) Resolve(cgroupID uint64) (container.ContainerInfo, telemetry.AttributionState) {
 	if hr.docker != nil {

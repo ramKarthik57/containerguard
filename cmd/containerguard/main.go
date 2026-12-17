@@ -24,10 +24,23 @@ import (
 	"cg-smoke-test/internal/network"
 	"cg-smoke-test/internal/pipeline"
 	"cg-smoke-test/internal/policy"
+	"cg-smoke-test/internal/resource"
 	"cg-smoke-test/internal/session"
+	"cg-smoke-test/internal/storage"
 	"cg-smoke-test/internal/telemetry"
 	"cg-smoke-test/internal/tui"
 )
+
+type dockerTargetAdapter struct {
+	r *container.ContainerResolver
+}
+
+func (d dockerTargetAdapter) CanonicalContainers() []container.ContainerInfo {
+	if d.r == nil {
+		return nil
+	}
+	return d.r.ActiveContainers()
+}
 
 // loadAndValidatePolicy resolves startup policy config, applies CLI overrides, and enforces strict validation.
 // Returns (policyMgr, effectiveConfig, auditLocked, error).
@@ -135,6 +148,10 @@ func main() {
 	k8sNodeName := flag.String("k8s-node-name", "", "Local Kubernetes Node name (defaults to NODE_NAME env var if set)")
 	k8sNodeScope := flag.Bool("k8s-node-cgroup-scope", false, "Filter foreign-node cgroups when running DaemonSet on a shared kernel")
 	cgroupRoot := flag.String("cgroup-root", "", "Override cgroup v2 root directory (default /sys/fs/cgroup)")
+	resourceEnabled := flag.Bool("resource", false, "Enable Gate G2 read-only cgroup v2 CPU/Memory/IO/PSI resource sampling")
+	resourceInterval := flag.Duration("resource-interval", 0, "Override Gate G2 resource sampling interval (e.g. 1s)")
+	runIDFlag := flag.String("run-id", "", "Unique experimental run ID for resource telemetry attribution")
+	resourcesLog := flag.String("resources-log", "", "Path to JSONL file for Gate G2 resource samples")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -287,6 +304,68 @@ func main() {
 
 	// Hook policy reloads dynamically while preserving startup audit lock
 	registerPolicyReloadHook(policyMgr, detectionEngine, mitigEngine, auditLocked)
+
+	// 9b. Initialize Isolated Gate G2 Resource & PSI Sampler (decoupled from eBPF event pipeline)
+	rCfg := activePolicy.Resource
+	if *resourceEnabled {
+		rCfg.Enabled = true
+	}
+	if *resourceInterval > 0 {
+		rCfg.Interval = *resourceInterval
+	}
+	if *runIDFlag != "" {
+		rCfg.RunID = *runIDFlag
+	}
+	if *cgroupRoot != "" {
+		rCfg.CgroupRoot = *cgroupRoot
+	} else if rCfg.CgroupRoot == "" {
+		rCfg.CgroupRoot = "/sys/fs/cgroup"
+	}
+	if rCfg.Enabled {
+		if rCfg.RunID == "" {
+			rCfg.RunID = fmt.Sprintf("run_%s_%d", time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
+		}
+		if err := storage.ValidateRunID(rCfg.RunID); err != nil {
+			log.Fatalf("[resource] %v", err)
+		}
+		resLogPath := activePolicy.Export.JSONL.ResourcesLog
+		if *resourcesLog != "" {
+			resLogPath = *resourcesLog
+		}
+		var sqliteSink resource.SampleSink
+		if sqlStore := exporter.SQLite(); sqlStore != nil {
+			sqliteSink = sqlStore
+		}
+		resSink, err := resource.NewMultiSink(resLogPath, sqliteSink)
+		if err != nil {
+			log.Fatalf("[resource] initializing resource sink: %v", err)
+		}
+		defer func() {
+			_ = resSink.Close()
+		}()
+
+		var tp resource.TargetProvider
+		if prov, ok := activeResolver.(resource.TargetProvider); ok {
+			tp = prov
+		} else if dockerResolver != nil {
+			tp = dockerTargetAdapter{r: dockerResolver}
+		}
+		resSampler := resource.NewSampler(resource.SamplerConfig{
+			Enabled:     true,
+			RunID:       rCfg.RunID,
+			ClusterName: kCfg.ClusterName,
+			CgroupRoot:  rCfg.CgroupRoot,
+			Interval:    rCfg.Interval,
+		}, tp, resSink)
+		exporter.SetResourceMetricsProvider(resSampler)
+		go resSampler.Run(ctx)
+		log.Printf("[resource] Cgroup v2 resource & PSI sampler active (run_id=%s, interval=%s, jsonl=%q)", rCfg.RunID, rCfg.Interval, resLogPath)
+		defer func() {
+			rAcc := resSampler.SnapshotAccounting()
+			rJSON, _ := json.Marshal(rAcc)
+			log.Printf("[resource] Final sampler accounting: %s", string(rJSON))
+		}()
+	}
 
 	// 10. Initialize TUI Monitor
 	var liveMon *tui.LiveMonitor

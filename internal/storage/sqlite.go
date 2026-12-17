@@ -14,6 +14,7 @@ import (
 
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
+	"cg-smoke-test/internal/resource"
 	"cg-smoke-test/internal/telemetry"
 )
 
@@ -155,7 +156,62 @@ func (s *SQLiteStorage) initSchema() error {
 	}
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_k8s ON events(namespace, pod_name, tenant);`)
 	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_alerts_k8s ON alerts(namespace, pod_name, tenant);`)
-	return nil
+
+	resourceSchema := `
+	CREATE TABLE IF NOT EXISTS resource_samples (
+		sample_id TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL,
+		sequence INTEGER NOT NULL,
+		timestamp TEXT NOT NULL,
+		interval_seconds REAL,
+		cluster_name TEXT DEFAULT '',
+		node_name TEXT DEFAULT '',
+		namespace TEXT DEFAULT '',
+		pod_name TEXT DEFAULT '',
+		pod_uid TEXT DEFAULT '',
+		container_id TEXT NOT NULL,
+		container_name TEXT DEFAULT '',
+		runtime TEXT DEFAULT '',
+		cgroup_id INTEGER NOT NULL,
+		cgroup_path TEXT NOT NULL,
+		tenant TEXT DEFAULT '',
+		tenant_source TEXT DEFAULT '',
+		attribution_confidence TEXT DEFAULT '',
+		generation INTEGER NOT NULL,
+		is_delta_valid INTEGER NOT NULL,
+		cpu_cores_consumed REAL DEFAULT 0,
+		cpu_percent_single REAL DEFAULT 0,
+		cpu_quota_util_pct REAL,
+		cpu_nr_throttled INTEGER DEFAULT 0,
+		cpu_throttled_usec INTEGER DEFAULT 0,
+		cpu_status TEXT NOT NULL,
+		memory_current_bytes INTEGER DEFAULT 0,
+		memory_max_bytes INTEGER DEFAULT 0,
+		memory_unlimited INTEGER NOT NULL,
+		memory_limit_util_pct REAL,
+		memory_status TEXT NOT NULL,
+		io_read_bps REAL DEFAULT 0,
+		io_write_bps REAL DEFAULT 0,
+		io_status TEXT NOT NULL,
+		cpu_psi_some_avg10 REAL,
+		cpu_psi_some_total_usec INTEGER,
+		cpu_psi_status TEXT NOT NULL,
+		mem_psi_some_avg10 REAL,
+		mem_psi_some_total_usec INTEGER,
+		mem_psi_full_avg10 REAL,
+		mem_psi_status TEXT NOT NULL,
+		io_psi_some_avg10 REAL,
+		io_psi_some_total_usec INTEGER,
+		io_psi_full_avg10 REAL,
+		io_psi_status TEXT NOT NULL,
+		raw_json TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_resource_run_seq ON resource_samples(run_id, sequence);
+	CREATE INDEX IF NOT EXISTS idx_resource_tenant ON resource_samples(tenant, namespace, pod_name);
+	CREATE INDEX IF NOT EXISTS idx_resource_container ON resource_samples(container_id, cgroup_id);
+	`
+	_, err := s.db.Exec(resourceSchema)
+	return err
 }
 
 func (s *SQLiteStorage) ensureColumns(table string, cols []string) error {
@@ -407,6 +463,121 @@ func (s *SQLiteStorage) QueryAlertsBySeverity(severity string, limit int) ([]*de
 		}
 	}
 	return alerts, nil
+}
+
+// WriteResourceSample persists a Gate G2 cgroup v2 CPU/Memory/IO/PSI sample into resource_samples.
+func (s *SQLiteStorage) WriteResourceSample(sample *resource.ResourceSample) error {
+	if sample == nil {
+		return nil
+	}
+	data, err := json.Marshal(sample)
+	if err != nil {
+		return err
+	}
+
+	var deltaInt int
+	if sample.IsDeltaValid {
+		deltaInt = 1
+	}
+	var memUnlimInt int
+	if sample.Memory.UnlimitedMax {
+		memUnlimInt = 1
+	}
+
+	nullableFloat := func(p *float64) any {
+		if p == nil {
+			return nil
+		}
+		return *p
+	}
+	psiFields := func(p resource.PSIMetrics) (someAvg10, someTotal, fullAvg10 any) {
+		if p.Status == resource.StatusAvailable {
+			if p.Some != nil {
+				someAvg10 = p.Some.Avg10
+				someTotal = p.Some.TotalUSec
+			}
+			if p.Full != nil {
+				fullAvg10 = p.Full.Avg10
+			}
+		}
+		return
+	}
+
+	cpuSomeAvg10, cpuSomeTotal, _ := psiFields(sample.CPUPressure)
+	memSomeAvg10, memSomeTotal, memFullAvg10 := psiFields(sample.MemoryPressure)
+	ioSomeAvg10, ioSomeTotal, ioFullAvg10 := psiFields(sample.IOPressure)
+
+	query := `
+	INSERT OR IGNORE INTO resource_samples (
+		sample_id, run_id, sequence, timestamp, interval_seconds,
+		cluster_name, node_name, namespace, pod_name, pod_uid,
+		container_id, container_name, runtime, cgroup_id, cgroup_path,
+		tenant, tenant_source, attribution_confidence, generation, is_delta_valid,
+		cpu_cores_consumed, cpu_percent_single, cpu_quota_util_pct, cpu_nr_throttled, cpu_throttled_usec, cpu_status,
+		memory_current_bytes, memory_max_bytes, memory_unlimited, memory_limit_util_pct, memory_status,
+		io_read_bps, io_write_bps, io_status,
+		cpu_psi_some_avg10, cpu_psi_some_total_usec, cpu_psi_status,
+		mem_psi_some_avg10, mem_psi_some_total_usec, mem_psi_full_avg10, mem_psi_status,
+		io_psi_some_avg10, io_psi_some_total_usec, io_psi_full_avg10, io_psi_status,
+		raw_json
+	) VALUES (
+		?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?, ?,
+		?, ?, ?, ?, ?,
+		?, ?, ?,
+		?, ?, ?,
+		?, ?, ?, ?,
+		?, ?, ?, ?,
+		?
+	);`
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err = s.db.Exec(query,
+		sample.SampleID,
+		sample.RunID,
+		sample.Sequence,
+		sample.Timestamp.Format(time.RFC3339Nano),
+		sample.IntervalSeconds,
+		sample.ClusterName,
+		sample.NodeName,
+		sample.Namespace,
+		sample.PodName,
+		sample.PodUID,
+		sample.ContainerID,
+		sample.ContainerName,
+		sample.Runtime,
+		sample.CgroupID,
+		sample.CgroupPath,
+		sample.Tenant,
+		sample.TenantSource,
+		sample.AttributionConfidence,
+		sample.Generation,
+		deltaInt,
+		sample.CPU.CoresConsumed,
+		sample.CPU.PercentSingleCPU,
+		nullableFloat(sample.CPU.QuotaUtilizationPct),
+		sample.CPU.NrThrottled,
+		sample.CPU.ThrottledUSec,
+		string(sample.CPU.Status),
+		sample.Memory.CurrentBytes,
+		sample.Memory.MaxBytes,
+		memUnlimInt,
+		nullableFloat(sample.Memory.LimitUtilizationPct),
+		string(sample.Memory.Status),
+		sample.IO.ReadBytesPerSec,
+		sample.IO.WriteBytesPerSec,
+		string(sample.IO.Status),
+		cpuSomeAvg10, cpuSomeTotal, string(sample.CPUPressure.Status),
+		memSomeAvg10, memSomeTotal, memFullAvg10, string(sample.MemoryPressure.Status),
+		ioSomeAvg10, ioSomeTotal, ioFullAvg10, string(sample.IOPressure.Status),
+		string(data),
+	)
+	return err
 }
 
 // Close closes the SQLite database handle.

@@ -524,6 +524,9 @@ func TestK8sMetadataFreshnessOutageRecoveryAndMonotonicSync(t *testing.T) {
 	if infoNew, stNew := res.Resolve(inoNew); stNew != telemetry.AttributionUnresolved || infoNew.Namespace != "" || infoNew.Tenant != "" {
 		t.Fatalf("expected new pod during outage UNRESOLVED with empty metadata, got state=%s info=%+v", stNew, infoNew)
 	}
+	if freshOutage := res.CanonicalContainers(); len(freshOutage) != 0 {
+		t.Fatalf("CanonicalContainers() MUST return 0 containers during API outage, got %d", len(freshOutage))
+	}
 
 	// 3. Simulate API recovery -> clears error, both old and new pods become RESOLVED
 	api.mu.Lock()
@@ -548,8 +551,14 @@ func TestK8sMetadataFreshnessOutageRecoveryAndMonotonicSync(t *testing.T) {
 	if infoExp, stExp := res.Resolve(ino1); stExp != telemetry.AttributionStaleMapping || !infoExp.IsStale {
 		t.Fatalf("expected expired cache (>MetadataTTL) downgraded to STALE_MAPPING, got state=%s info=%+v", stExp, infoExp)
 	}
+	if freshExp := res.CanonicalContainers(); len(freshExp) != 0 {
+		t.Fatalf("CanonicalContainers() MUST return 0 containers after MetadataTTL expiry, got %d", len(freshExp))
+	}
 	if err := res.SyncOnce(context.Background(), true); err != nil {
 		t.Fatalf("refresh SyncOnce: %v", err)
+	}
+	if freshRecov := res.CanonicalContainers(); len(freshRecov) != 2 {
+		t.Fatalf("expected 2 fresh canonical containers after recovery, got %d", len(freshRecov))
 	}
 	if _, st := res.Resolve(ino1); st != telemetry.AttributionResolved {
 		t.Fatalf("expected RESOLVED after refresh, got %s", st)

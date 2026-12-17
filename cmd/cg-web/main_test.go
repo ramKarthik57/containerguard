@@ -12,6 +12,7 @@ import (
 
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
+	"cg-smoke-test/internal/resource"
 	"cg-smoke-test/internal/storage"
 	"cg-smoke-test/internal/telemetry"
 )
@@ -277,7 +278,7 @@ func TestWebAllowlistedBoundedQuery(t *testing.T) {
 		t.Errorf("expected 400 for limit=500, got %d", limRec.Code)
 	}
 
-	for _, preset := range []string{"alerts", "mitigations", "events", "summary", "k8s_tenants"} {
+	for _, preset := range []string{"alerts", "mitigations", "events", "summary", "k8s_tenants", "resources"} {
 		pReq := httptest.NewRequest(http.MethodGet, "/api/query?preset="+preset+"&limit=5", nil)
 		pRec := httptest.NewRecorder()
 		handler.ServeHTTP(pRec, pReq)
@@ -340,5 +341,70 @@ func TestWebKubernetesMetadataAndTenantPreset(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.expected) {
 			t.Fatalf("endpoint %s expected substring %q (code=%d): %s", tc.url, tc.expected, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestWebResourceTelemetryAndFilters(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "g2_res.db")
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage: %v", err)
+	}
+	quotaUtil := 42.5
+	memUtil := 60.0
+	_ = store.WriteResourceSample(&resource.ResourceSample{
+		SampleID:        "run1-000001-cid1",
+		RunID:           "run1",
+		Sequence:        1,
+		Timestamp:       time.Now().UTC(),
+		IntervalSeconds: 1.0,
+		NodeName:        "containerguard-g1-worker",
+		Namespace:       "cg-tenant-alpha",
+		PodName:         "alpha-cpu-pod",
+		PodUID:          "uid-a1",
+		ContainerID:     "cid111",
+		ContainerName:   "cg-tenant-alpha/alpha-cpu-pod/app",
+		Runtime:         "containerd",
+		CgroupID:        501,
+		CgroupPath:      "/kubepods.slice/pod-a1/cri-containerd-cid111.scope",
+		Tenant:          "alpha-corp",
+		IsDeltaValid:    true,
+		CPU: resource.CPUTelemetry{
+			Status:              resource.StatusAvailable,
+			CoresConsumed:       0.2125,
+			PercentSingleCPU:    21.25,
+			QuotaUtilizationPct: &quotaUtil,
+		},
+		Memory: resource.MemoryTelemetry{
+			Status:              resource.StatusAvailable,
+			CurrentBytes:        40265318,
+			MaxBytes:            67108864,
+			LimitUtilizationPct: &memUtil,
+		},
+		IO:             resource.IOTelemetry{Status: resource.StatusAvailable, WriteBytesPerSec: 8192},
+		CPUPressure:    resource.PSIMetrics{Status: resource.StatusAvailable, Some: &resource.PSIWindow{Avg10: 1.25, TotalUSec: 12000}},
+		MemoryPressure: resource.PSIMetrics{Status: resource.StatusUnsupported},
+		IOPressure:     resource.PSIMetrics{Status: resource.StatusAvailable, Some: &resource.PSIWindow{Avg10: 0.0, TotalUSec: 0}},
+	})
+	_ = store.Close()
+
+	srv := NewServer(Config{BindAddr: "127.0.0.1", Port: 8080, DBPath: dbPath})
+	srv.initDB()
+	defer srv.db.Close()
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/resources?tenant=alpha-corp&pod=alpha-cpu-pod", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"alpha-cpu-pod"`) || !strings.Contains(rec.Body.String(), `"unsupported"`) {
+		t.Fatalf("unexpected /api/resources response (code=%d): %s", rec.Code, rec.Body.String())
+	}
+
+	reqMiss := httptest.NewRequest(http.MethodGet, "/api/resources?tenant=nonexistent", nil)
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusOK || !strings.Contains(recMiss.Body.String(), `"count":0`) {
+		t.Fatalf("expected 0 matching samples for nonexistent tenant filter, got: %s", recMiss.Body.String())
 	}
 }
