@@ -1,0 +1,13 @@
+=== Building ContainerGuard (Output: /home/ram/ebpf-smoke-test/build/bin, /home/ram/ebpf-smoke-test/build/bpf) ===
+[1/3] Compiling eBPF kernel program (execve_events.c)...
+[2/3] Checking Go formatting and running go vet...
+[3/3] Compiling Go daemon and cg-top...
+=== Build Complete ===
+--- Artifact Digest Accounting ---
+ eBPF Kernel Object: 1e848aa122617fa2c44837a82680ad4771fd21403ed8bd8f2ef89e23d7e166ec
+   [NOTE] Bytecode differs from official milestone (compiler/toolchain divergence).
+ Go Control Daemon:  4118cab6050cfd371e859a56d1cbef0be7297459bc8401d82aae8b0555025e6c
+   [NOTE] Binary differs from official milestone (Go build-id / toolchain timestamp).
+
+[i] Tracked release binaries (bin/containerguard, bpf/execve_events.o) were preserved.
+    Built artifacts reside in build/bin/ and build/bpf/.
