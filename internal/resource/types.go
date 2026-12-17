@@ -179,17 +179,22 @@ type ResourceSample struct {
 	IOPressure            PSIMetrics      `json:"io_pressure"`
 }
 
-// SamplerAccounting tracks non-intrusive sampling metrics, duplicate rejections, and persistence timing bounds.
+// SamplerAccounting tracks non-intrusive sampling metrics, duplicate rejections, persistence timing bounds,
+// and Gate G3 preflight run-validity flags.
 type SamplerAccounting struct {
-	TicksExecuted        uint64 `json:"ticks_executed"`
-	SamplesCollected     uint64 `json:"samples_collected"`
-	SampleErrors         uint64 `json:"sample_errors"`
-	CounterResets        uint64 `json:"counter_resets"`
-	DuplicateCollisions  uint64 `json:"duplicate_collisions"`
-	PersistenceFailures  uint64 `json:"persistence_failures"`
-	StoppedBySampleLimit bool   `json:"stopped_by_sample_limit"`
-	LastTickDurationUSec int64  `json:"last_tick_duration_usec"`
-	AvgSampleDurationUS  int64  `json:"avg_sample_duration_usec"`
-	LastPersistWaitUSec  int64  `json:"last_persist_wait_usec"`
-	MaxPersistWaitUSec   int64  `json:"max_persist_wait_usec"`
+	TicksExecuted         uint64 `json:"ticks_executed"`
+	SamplesCollected      uint64 `json:"samples_collected"`
+	SampleErrors          uint64 `json:"sample_errors"`
+	CounterResets         uint64 `json:"counter_resets"`
+	DuplicateCollisions   uint64 `json:"duplicate_collisions"`
+	PersistenceFailures   uint64 `json:"persistence_failures"`
+	SplitWriteInvalidated bool   `json:"split_write_invalidated"`
+	ShutdownTimedOut      bool   `json:"shutdown_timed_out"`
+	RunInvalidated        bool   `json:"run_invalidated"`
+	InvalidationReason    string `json:"invalidation_reason,omitempty"`
+	StoppedBySampleLimit  bool   `json:"stopped_by_sample_limit"`
+	LastTickDurationUSec  int64  `json:"last_tick_duration_usec"`
+	AvgSampleDurationUS   int64  `json:"avg_sample_duration_usec"`
+	LastPersistWaitUSec   int64  `json:"last_persist_wait_usec"`
+	MaxPersistWaitUSec    int64  `json:"max_persist_wait_usec"`
 }

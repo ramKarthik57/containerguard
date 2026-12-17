@@ -46,16 +46,17 @@ type Config struct {
 }
 
 type Server struct {
-	cfg              Config
-	mu               sync.RWMutex
-	db               *sql.DB
-	clients          map[chan []byte]bool
-	clientMu         sync.Mutex
-	lastScrape       map[string]float64
-	lastStatus       []byte
-	simSem           chan struct{}
-	hasK8sCols       bool
-	hasResourceTable bool
+	cfg                 Config
+	mu                  sync.RWMutex
+	db                  *sql.DB
+	clients             map[chan []byte]bool
+	clientMu            sync.Mutex
+	lastScrape          map[string]float64
+	lastStatus          []byte
+	simSem              chan struct{}
+	hasK8sCols          bool
+	hasResourceTable    bool
+	hasCorrelationTable bool
 }
 
 type StatusResponse struct {
@@ -245,6 +246,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/alerts", s.handleAlerts)
 	mux.HandleFunc("/api/mitigations", s.handleMitigations)
 	mux.HandleFunc("/api/resources", s.handleResources)
+	mux.HandleFunc("/api/correlations", s.handleCorrelations)
 	mux.HandleFunc("/api/stream", s.handleSSE)
 	mux.HandleFunc("/api/query", s.handleSQLQuery)
 	mux.HandleFunc("/api/action/simulate", s.requireOperatorAuth(s.handleSimulate))
@@ -322,7 +324,8 @@ func (s *Server) initDB() {
 			s.db = db
 			s.hasK8sCols = s.detectK8sColumns(db)
 			s.hasResourceTable = s.detectTableExists(db, "resource_samples")
-			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s (k8s_schema=%v, resource_table=%v)", s.cfg.DBPath, s.hasK8sCols, s.hasResourceTable)
+			s.hasCorrelationTable = s.detectTableExists(db, "correlations")
+			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s (k8s_schema=%v, resource_table=%v, corr_table=%v)", s.cfg.DBPath, s.hasK8sCols, s.hasResourceTable, s.hasCorrelationTable)
 		}
 	}
 }
@@ -945,21 +948,156 @@ func minLen(a, b int) int {
 }
 
 var allowlistedPresets = map[string]string{
-	"alerts":      "SELECT id, seq_num, rule_id, title, severity, action, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
-	"mitigations": "SELECT id, alert_id, rule_id, action_taken, mode, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
-	"events":      "SELECT seq_num, comm, filename, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
-	"summary":     "SELECT rule_id, severity, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity ORDER BY total DESC LIMIT ?",
-	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
-	"resources":   "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
+	"alerts":       "SELECT id, seq_num, rule_id, title, severity, action, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
+	"mitigations":  "SELECT id, alert_id, rule_id, action_taken, mode, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
+	"events":       "SELECT seq_num, comm, filename, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
+	"summary":      "SELECT rule_id, severity, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity ORDER BY total DESC LIMIT ?",
+	"k8s_tenants":  "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
+	"resources":    "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
+	"correlations": "SELECT correlation_id, run_id, classification, confidence, ROUND(heuristic_impact_index, 3) AS impact_idx, source_tenant, source_pod, affected_tenant, affected_pod, shared_node, trigger_kind, trigger_rule_id, evidence_summary, timestamp FROM correlations ORDER BY sequence DESC LIMIT ?",
 }
 
 var allowlistedK8sPresets = map[string]string{
-	"alerts":      "SELECT id, seq_num, rule_id, title, severity, action, node_name, namespace, pod_name, tenant, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
-	"mitigations": "SELECT id, alert_id, rule_id, action_taken, mode, node_name, namespace, pod_name, tenant, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
-	"events":      "SELECT seq_num, comm, filename, runtime, node_name, namespace, pod_name, tenant, state, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
-	"summary":     "SELECT rule_id, severity, COALESCE(NULLIF(tenant,''),'-') AS tenant, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity, tenant ORDER BY total DESC LIMIT ?",
-	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
-	"resources":   "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
+	"alerts":       "SELECT id, seq_num, rule_id, title, severity, action, node_name, namespace, pod_name, tenant, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
+	"mitigations":  "SELECT id, alert_id, rule_id, action_taken, mode, node_name, namespace, pod_name, tenant, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
+	"events":       "SELECT seq_num, comm, filename, runtime, node_name, namespace, pod_name, tenant, state, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
+	"summary":      "SELECT rule_id, severity, COALESCE(NULLIF(tenant,''),'-') AS tenant, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity, tenant ORDER BY total DESC LIMIT ?",
+	"k8s_tenants":  "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
+	"resources":    "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
+	"correlations": "SELECT correlation_id, run_id, classification, confidence, ROUND(heuristic_impact_index, 3) AS impact_idx, source_tenant, source_pod, source_node, affected_tenant, affected_pod, affected_node, shared_node, trigger_kind, trigger_rule_id, evidence_summary, timestamp FROM correlations ORDER BY sequence DESC LIMIT ?",
+}
+
+func (s *Server) handleCorrelations(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.db == nil {
+		s.initDB()
+	}
+	if s.db == nil || !s.hasCorrelationTable {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"available":       false,
+			"correlations":    []interface{}{},
+			"classifications": []string{},
+			"tenants":         []string{},
+		})
+		return
+	}
+
+	limit := 50
+	if l := strings.TrimSpace(r.URL.Query().Get("limit")); l != "" {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed >= 1 && parsed <= 200 {
+			limit = parsed
+		}
+	}
+
+	classFilter := strings.TrimSpace(r.URL.Query().Get("classification"))
+	tenantFilter := strings.TrimSpace(r.URL.Query().Get("tenant"))
+	srcTenantFilter := strings.TrimSpace(r.URL.Query().Get("source_tenant"))
+	affTenantFilter := strings.TrimSpace(r.URL.Query().Get("affected_tenant"))
+	runIDFilter := strings.TrimSpace(r.URL.Query().Get("run_id"))
+
+	var clauses []string
+	var args []interface{}
+	if classFilter != "" {
+		clauses = append(clauses, "classification = ?")
+		args = append(args, classFilter)
+	}
+	if tenantFilter != "" {
+		clauses = append(clauses, "(source_tenant = ? OR affected_tenant = ?)")
+		args = append(args, tenantFilter, tenantFilter)
+	}
+	if srcTenantFilter != "" {
+		clauses = append(clauses, "source_tenant = ?")
+		args = append(args, srcTenantFilter)
+	}
+	if affTenantFilter != "" {
+		clauses = append(clauses, "affected_tenant = ?")
+		args = append(args, affTenantFilter)
+	}
+	if runIDFilter != "" {
+		clauses = append(clauses, "run_id = ?")
+		args = append(args, runIDFilter)
+	}
+
+	q := "SELECT raw_json FROM correlations"
+	if len(clauses) > 0 {
+		q += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	q += " ORDER BY sequence DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		http.Error(w, "Query correlations error: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	var list []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if scanErr := rows.Scan(&raw); scanErr == nil && json.Valid([]byte(raw)) {
+			list = append(list, json.RawMessage(raw))
+		}
+	}
+	if list == nil {
+		list = []json.RawMessage{}
+	}
+
+	classes := s.distinctCorrelationColumn("classification")
+	srcTenants := s.distinctCorrelationColumn("source_tenant")
+	affTenants := s.distinctCorrelationColumn("affected_tenant")
+	tenantSet := make(map[string]bool)
+	for _, t := range append(srcTenants, affTenants...) {
+		if t != "" {
+			tenantSet[t] = true
+		}
+	}
+	var tenants []string
+	for t := range tenantSet {
+		tenants = append(tenants, t)
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"available":       true,
+		"count":           len(list),
+		"correlations":    list,
+		"classifications": classes,
+		"tenants":         tenants,
+	})
+}
+
+func (s *Server) distinctCorrelationColumn(col string) []string {
+	var q string
+	switch col {
+	case "classification":
+		q = "SELECT DISTINCT classification FROM correlations WHERE classification != '' ORDER BY classification ASC"
+	case "source_tenant":
+		q = "SELECT DISTINCT source_tenant FROM correlations WHERE source_tenant != '' ORDER BY source_tenant ASC"
+	case "affected_tenant":
+		q = "SELECT DISTINCT affected_tenant FROM correlations WHERE affected_tenant != '' ORDER BY affected_tenant ASC"
+	default:
+		return []string{}
+	}
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var val string
+		if scanErr := rows.Scan(&val); scanErr == nil && val != "" {
+			out = append(out, val)
+		}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out
 }
 
 func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -116,6 +117,14 @@ type Sampler struct {
 	recent     []ResourceSample
 	accounting SamplerAccounting
 	totalDurUS int64
+	onSample   func(ResourceSample)
+}
+
+// SetSampleObserver registers an optional non-blocking listener invoked after a sample is persisted.
+func (s *Sampler) SetSampleObserver(fn func(ResourceSample)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSample = fn
 }
 
 // NewSampler creates a cgroup v2 resource & PSI sampler, clamping/enforcing interval bounds cleanly.
@@ -208,6 +217,20 @@ func (s *Sampler) SnapshotAccounting() SamplerAccounting {
 	return s.accounting
 }
 
+// MarkShutdownTimedOut explicitly flags that the sampler did not finish draining within the
+// shutdown timeout window so the run cannot be classified as complete/valid research evidence.
+func (s *Sampler) MarkShutdownTimedOut(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accounting.ShutdownTimedOut = true
+	s.accounting.RunInvalidated = true
+	if s.accounting.InvalidationReason == "" {
+		s.accounting.InvalidationReason = reason
+	} else {
+		s.accounting.InvalidationReason += "; " + reason
+	}
+}
+
 // RecentSamples returns bounded recent samples (latest last).
 func (s *Sampler) RecentSamples() []ResourceSample {
 	s.mu.Lock()
@@ -264,12 +287,20 @@ func (s *Sampler) SampleOnce() []ResourceSample {
 				s.accounting.MaxPersistWaitUSec = pWait
 			}
 			if err != nil {
+				if errors.Is(err, ErrSplitWriteInvalidated) {
+					s.accounting.SplitWriteInvalidated = true
+					s.accounting.RunInvalidated = true
+					s.accounting.InvalidationReason = err.Error()
+				}
 				if strings.Contains(strings.ToLower(err.Error()), "duplicate") || strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
 					s.accounting.DuplicateCollisions++
 				}
 				s.accounting.PersistenceFailures++
 				s.mu.Unlock()
 				log.Printf("[resource] persistence error for %s: %v", shortID(info.ID), err)
+				if errors.Is(err, ErrSplitWriteInvalidated) {
+					break
+				}
 				continue
 			}
 			s.mu.Unlock()
@@ -285,7 +316,11 @@ func (s *Sampler) SampleOnce() []ResourceSample {
 		} else {
 			s.recent = append(s.recent, sample)
 		}
+		obsFn := s.onSample
 		s.mu.Unlock()
+		if obsFn != nil {
+			obsFn(sample)
+		}
 
 		emitted = append(emitted, sample)
 	}

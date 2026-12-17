@@ -176,9 +176,44 @@ func TestPrepareExclusiveResourcePathsGuardsHistoricalEvidence(t *testing.T) {
 	_ = os.WriteFile(existingDB, []byte("old"), 0644)
 	basePolicy.Export.SQLite.Path = existingDB
 
-	// 1. Direct invocation refusing pre-existing SQLite database without -run-dir
+	// 1. Direct invocation refusing pre-existing SQLite database and ALL pre-existing JSONL paths
 	if _, err := prepareExclusiveResourcePaths(basePolicy, true, time.Second, "g2_test_1", "", filepath.Join(tmp, "res.jsonl"), ""); err == nil {
 		t.Fatalf("expected prepareExclusiveResourcePaths to refuse pre-existing SQLite DB")
+	}
+	for _, field := range []string{"events", "alerts", "mitigations", "correlations"} {
+		cfgX := policy.DefaultConfig()
+		cfgX.Export.SQLite.Path = filepath.Join(tmp, "fresh_"+field+".db")
+		existingLog := filepath.Join(tmp, "existing_"+field+".jsonl")
+		_ = os.WriteFile(existingLog, []byte("{}\n"), 0644)
+		switch field {
+		case "events":
+			cfgX.Export.JSONL.EventsLog = existingLog
+			cfgX.Export.JSONL.AlertsLog = filepath.Join(tmp, "fresh_a.jsonl")
+			cfgX.Export.JSONL.MitigationsLog = filepath.Join(tmp, "fresh_m.jsonl")
+		case "alerts":
+			cfgX.Export.JSONL.EventsLog = filepath.Join(tmp, "fresh_e.jsonl")
+			cfgX.Export.JSONL.AlertsLog = existingLog
+			cfgX.Export.JSONL.MitigationsLog = filepath.Join(tmp, "fresh_m.jsonl")
+		case "mitigations":
+			cfgX.Export.JSONL.EventsLog = filepath.Join(tmp, "fresh_e.jsonl")
+			cfgX.Export.JSONL.AlertsLog = filepath.Join(tmp, "fresh_a.jsonl")
+			cfgX.Export.JSONL.MitigationsLog = existingLog
+		case "correlations":
+			cfgX.Export.JSONL.EventsLog = filepath.Join(tmp, "fresh_e.jsonl")
+			cfgX.Export.JSONL.AlertsLog = filepath.Join(tmp, "fresh_a.jsonl")
+			cfgX.Export.JSONL.MitigationsLog = filepath.Join(tmp, "fresh_m.jsonl")
+			cfgX.Export.JSONL.CorrelationsLog = existingLog
+		}
+		if _, err := prepareExclusiveResourcePaths(cfgX, true, time.Second, "g3_excl_"+field, "", "", ""); err == nil {
+			t.Fatalf("expected prepareExclusiveResourcePaths to refuse pre-existing %s JSONL", field)
+		}
+	}
+
+	// Positive resource bounds required when RequireBounds or Correlation.Enabled
+	cfgUnbounded := policy.DefaultConfig()
+	cfgUnbounded.Resource.RequireBounds = true
+	if _, err := prepareExclusiveResourcePaths(cfgUnbounded, true, time.Second, "g3_unbounded", filepath.Join(tmp, "runs_ub"), "", ""); err == nil {
+		t.Fatalf("expected unbounded resource config with RequireBounds=true to fail validation")
 	}
 
 	// 2. Exclusive -run-dir creates brand-new isolated paths and rejects second reuse of same run_id

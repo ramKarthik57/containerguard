@@ -2,27 +2,37 @@ package resource
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 )
 
+// ErrSplitWriteInvalidated indicates that SQLite persisted a record whose subsequent JSONL append failed,
+// leaving sinks inconsistent and invalidating the experimental run for research evaluation.
+var ErrSplitWriteInvalidated = errors.New("split-write persistence failure invalidated run")
+
 // MultiSink writes ResourceSamples strictly and consistently to a secondary sink (SQLite)
 // and an exclusively created JSONL file.
-// Duplicate sample_ids and persistence failures are rejected explicitly and never split JSONL/SQLite state.
+// Duplicate sample_ids, persistence failures, and SQLite/JSONL split writes fail closed explicitly.
 type MultiSink struct {
-	mu        sync.Mutex
-	jsonlFile *os.File
-	secondary SampleSink
-	seenIDs   map[string]bool
-	closed    bool
+	mu                 sync.Mutex
+	jsonlPath          string
+	jsonlFile          io.WriteCloser
+	secondary          SampleSink
+	seenIDs            map[string]bool
+	closed             bool
+	splitInvalidated   bool
+	invalidationReason string
+	onInvalidation     func(runID, status, reason string)
 }
 
 // NewMultiSink initializes an exclusive, collision-resistant resource sample writer.
 // Opening a pre-existing jsonlPath fails closed (O_EXCL) so historical logs are never appended or overwritten.
 func NewMultiSink(jsonlPath string, secondary SampleSink) (*MultiSink, error) {
-	var f *os.File
+	var f io.WriteCloser
 	if jsonlPath != "" {
 		dir := filepath.Dir(jsonlPath)
 		if dir != "." {
@@ -37,14 +47,40 @@ func NewMultiSink(jsonlPath string, secondary SampleSink) (*MultiSink, error) {
 		f = opened
 	}
 	return &MultiSink{
+		jsonlPath: jsonlPath,
 		jsonlFile: f,
 		secondary: secondary,
 		seenIDs:   make(map[string]bool),
 	}, nil
 }
 
+// NewMultiSinkWithWriter constructs a MultiSink around an injected JSONL writer (used in fault-injection tests).
+func NewMultiSinkWithWriter(jsonlPath string, w io.WriteCloser, secondary SampleSink) *MultiSink {
+	return &MultiSink{
+		jsonlPath: jsonlPath,
+		jsonlFile: w,
+		secondary: secondary,
+		seenIDs:   make(map[string]bool),
+	}
+}
+
+// SetInvalidationHook registers a callback triggered immediately if a split-write invalidates the run.
+func (m *MultiSink) SetInvalidationHook(fn func(runID, status, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onInvalidation = fn
+}
+
+// IsSplitWriteInvalidated reports whether a post-SQLite JSONL failure invalidated this sink.
+func (m *MultiSink) IsSplitWriteInvalidated() (bool, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.splitInvalidated, m.invalidationReason
+}
+
 // WriteResourceSample enforces sample_id uniqueness, persists secondary (SQLite) first,
 // and appends JSONL only when secondary persistence succeeds so both sinks stay strictly aligned.
+// If JSONL append fails after SQLite succeeds, the run is marked split-write invalidated immediately.
 func (m *MultiSink) WriteResourceSample(sample *ResourceSample) error {
 	if sample == nil {
 		return nil
@@ -53,6 +89,9 @@ func (m *MultiSink) WriteResourceSample(sample *ResourceSample) error {
 	defer m.mu.Unlock()
 	if m.closed {
 		return fmt.Errorf("resource multi-sink closed")
+	}
+	if m.splitInvalidated {
+		return fmt.Errorf("%w: %s", ErrSplitWriteInvalidated, m.invalidationReason)
 	}
 	if m.seenIDs[sample.SampleID] {
 		return fmt.Errorf("duplicate sample_id collision rejected: %s", sample.SampleID)
@@ -75,7 +114,17 @@ func (m *MultiSink) WriteResourceSample(sample *ResourceSample) error {
 
 	if m.jsonlFile != nil {
 		if _, wErr := m.jsonlFile.Write(data); wErr != nil {
-			return fmt.Errorf("jsonl WriteResourceSample: %w", wErr)
+			reason := fmt.Sprintf("sample_id=%s persisted in SQLite but JSONL write failed: %v", sample.SampleID, wErr)
+			m.splitInvalidated = true
+			m.invalidationReason = reason
+			if m.jsonlPath != "" {
+				_ = os.WriteFile(m.jsonlPath+".invalid", []byte(reason+"\n"), 0o644)
+			}
+			hook := m.onInvalidation
+			if hook != nil {
+				hook(sample.RunID, "invalid_split_write", reason)
+			}
+			return fmt.Errorf("%w: %s", ErrSplitWriteInvalidated, reason)
 		}
 	}
 

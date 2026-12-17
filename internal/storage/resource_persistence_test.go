@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,4 +144,93 @@ func itoaSimple(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+type failingWriteCloser struct{}
+
+func (failingWriteCloser) Write([]byte) (int, error) {
+	return 0, errors.New("simulated EIO jsonl write failure")
+}
+func (failingWriteCloser) Close() error { return nil }
+
+func TestSplitWriteAfterSQLiteInvalidatesRunAndShutdownTimeoutRejects(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "split.db")
+	jsonlPath := filepath.Join(dir, "split_res.jsonl")
+
+	store, err := NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage: %v", err)
+	}
+	defer store.Close()
+
+	runID := "split_run_1"
+	if err := store.UpsertRunManifest(runID, "running", ""); err != nil {
+		t.Fatalf("UpsertRunManifest: %v", err)
+	}
+
+	sink := resource.NewMultiSinkWithWriter(jsonlPath, failingWriteCloser{}, store)
+	sink.SetInvalidationHook(func(id, status, reason string) {
+		_ = store.UpsertRunManifest(id, status, reason)
+	})
+	defer sink.Close()
+
+	sample := &resource.ResourceSample{
+		SampleID:    "split_run_1-000001-c1",
+		RunID:       runID,
+		Sequence:    1,
+		Timestamp:   time.Now().UTC(),
+		ContainerID: "c1",
+		CgroupID:    11,
+		CgroupPath:  "/sys/fs/cgroup/c1",
+		Generation:  1,
+		DeltaStatus: "baseline",
+	}
+
+	err = sink.WriteResourceSample(sample)
+	if !errors.Is(err, resource.ErrSplitWriteInvalidated) {
+		t.Fatalf("expected ErrSplitWriteInvalidated when JSONL fails after SQLite succeeds, got %v", err)
+	}
+	inv, reason := sink.IsSplitWriteInvalidated()
+	if !inv || !strings.Contains(reason, "JSONL write failed") {
+		t.Fatalf("expected IsSplitWriteInvalidated=true with reason, got inv=%v reason=%q", inv, reason)
+	}
+	if _, statErr := os.Stat(jsonlPath + ".invalid"); statErr != nil {
+		t.Fatalf("expected .invalid sidecar marker alongside JSONL: %v", statErr)
+	}
+
+	// Verify SQLite retained the orphaned record while run_manifests rejected the run for research
+	hasRun, _ := store.HasResourceRunID(runID)
+	if !hasRun {
+		t.Fatalf("expected SQLite to reflect persisted pre-JSONL-failure row")
+	}
+	valid, invReason, _ := store.IsRunValidForResearch(runID)
+	if valid {
+		t.Fatalf("expected IsRunValidForResearch=false after split-write invalidation")
+	}
+	st, _, _, _ := store.GetRunManifest(runID)
+	if st != "invalid_split_write" {
+		t.Fatalf("expected manifest status invalid_split_write, got %q (reason=%s)", st, invReason)
+	}
+
+	// Subsequent writes to invalidated sink fail closed
+	sample2 := *sample
+	sample2.SampleID = "split_run_1-000002-c1"
+	if err := sink.WriteResourceSample(&sample2); !errors.Is(err, resource.ErrSplitWriteInvalidated) {
+		t.Fatalf("expected subsequent writes on invalidated sink to fail closed with ErrSplitWriteInvalidated, got %v", err)
+	}
+
+	// Shutdown timeout invalidation test
+	sampler := resource.NewSampler(resource.DefaultSamplerConfig(), nil, nil)
+	sampler.MarkShutdownTimedOut("shutdown drain exceeded 3s")
+	acc := sampler.SnapshotAccounting()
+	if !acc.ShutdownTimedOut || !acc.RunInvalidated {
+		t.Fatalf("expected MarkShutdownTimedOut to mark ShutdownTimedOut & RunInvalidated: %+v", acc)
+	}
+	if err := store.UpsertRunManifest("timeout_run", "invalid_shutdown_timeout", acc.InvalidationReason); err != nil {
+		t.Fatal(err)
+	}
+	if valid2, _, _ := store.IsRunValidForResearch("timeout_run"); valid2 {
+		t.Fatalf("expected shutdown-timed-out run rejected for research")
+	}
 }

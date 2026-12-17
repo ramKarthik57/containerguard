@@ -18,6 +18,7 @@ import (
 
 	"cg-smoke-test/internal/collector"
 	"cg-smoke-test/internal/container"
+	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/export"
 	"cg-smoke-test/internal/k8s"
@@ -180,16 +181,29 @@ func prepareExclusiveResourcePaths(
 		activePolicy.Export.JSONL.AlertsLog = filepath.Join(outDir, "exec_paths_alerts.jsonl")
 		activePolicy.Export.JSONL.MitigationsLog = filepath.Join(outDir, "exec_paths_mitigations.jsonl")
 		activePolicy.Export.JSONL.ResourcesLog = filepath.Join(outDir, "resource_samples.jsonl")
+		activePolicy.Export.JSONL.CorrelationsLog = filepath.Join(outDir, "correlations.jsonl")
 		if activePolicy.Export.SQLite.Enabled {
 			activePolicy.Export.SQLite.Path = filepath.Join(outDir, fmt.Sprintf("containerguard_%s.db", activePolicy.Resource.RunID))
 		}
 		return true, nil
 	}
 
-	// Refuse accidental reuse of pre-existing resource JSONL or historical SQLite DBs on direct invocation
-	if resLog := activePolicy.Export.JSONL.ResourcesLog; resLog != "" {
-		if _, err := os.Stat(resLog); err == nil {
-			return false, fmt.Errorf("resource JSONL path %s already exists: pass a fresh path, new -run-id with -run-dir, or clean target directory", resLog)
+	// Refuse accidental reuse of ANY pre-existing experimental output path on direct invocation
+	pathChecks := []struct {
+		label string
+		path  string
+	}{
+		{"events JSONL", activePolicy.Export.JSONL.EventsLog},
+		{"alerts JSONL", activePolicy.Export.JSONL.AlertsLog},
+		{"mitigations JSONL", activePolicy.Export.JSONL.MitigationsLog},
+		{"resource JSONL", activePolicy.Export.JSONL.ResourcesLog},
+		{"correlations JSONL", activePolicy.Export.JSONL.CorrelationsLog},
+	}
+	for _, chk := range pathChecks {
+		if chk.path != "" {
+			if _, err := os.Stat(chk.path); err == nil {
+				return false, fmt.Errorf("%s path %s already exists: refusing to append/overwrite for exclusive run %q (pass -run-dir or unique path)", chk.label, chk.path, activePolicy.Resource.RunID)
+			}
 		}
 	}
 	if activePolicy.Export.SQLite.Enabled && activePolicy.Export.SQLite.Path != "" {
@@ -225,6 +239,8 @@ func main() {
 	runIDFlag := flag.String("run-id", "", "Unique experimental run ID for resource telemetry attribution")
 	runDirFlag := flag.String("run-dir", "", "Optional base directory for exclusive per-run evidence subdirectories")
 	resourcesLog := flag.String("resources-log", "", "Path to JSONL file for Gate G2 resource samples")
+	correlateEnabled := flag.Bool("correlate", false, "Enable Gate G3 read-only cross-tenant impact correlation engine")
+	correlationsLog := flag.String("correlations-log", "", "Path to JSONL file for Gate G3 correlation records")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -246,9 +262,16 @@ func main() {
 		defer policyMgr.Close()
 	}
 
-	// 1b. Enforce exclusive Gate G2 run paths & validation BEFORE opening any DB or JSONL sinks
+	// 1b. Enforce exclusive Gate G2/G3 run paths & bounds BEFORE opening any DB or JSONL sinks
+	if *correlateEnabled {
+		activePolicy.Correlation.Enabled = true
+		activePolicy.Resource.Enabled = true
+	}
+	if *correlationsLog != "" {
+		activePolicy.Export.JSONL.CorrelationsLog = *correlationsLog
+	}
 	resActive, err := prepareExclusiveResourcePaths(
-		activePolicy, *resourceEnabled, *resourceInterval, *runIDFlag, *runDirFlag, *resourcesLog, *cgroupRoot,
+		activePolicy, *resourceEnabled || *correlateEnabled, *resourceInterval, *runIDFlag, *runDirFlag, *resourcesLog, *cgroupRoot,
 	)
 	if err != nil {
 		log.Fatalf("[resource] preflight initialization failed: %v", err)
@@ -386,21 +409,110 @@ func main() {
 	// Hook policy reloads dynamically while preserving startup audit lock
 	registerPolicyReloadHook(policyMgr, detectionEngine, mitigEngine, auditLocked)
 
+	// 9a. Initialize Isolated Gate G3 Read-Only Correlation Engine (registered BEFORE sampler so sampler drains first on shutdown)
+	var corrEngine *correlation.Engine
+	var stopCorrelationEngine func()
+	if resActive && activePolicy.Correlation.Enabled {
+		cCfg := activePolicy.Correlation
+		corrLogPath := activePolicy.Export.JSONL.CorrelationsLog
+		var sqlCorrStore = exporter.SQLite()
+		var corrSecondary correlation.Sink
+		if sqlCorrStore != nil {
+			if hasCorr, hErr := sqlCorrStore.HasCorrelationRunID(activePolicy.Resource.RunID); hErr == nil && hasCorr {
+				log.Fatalf("[correlation] run_id %q already present in correlations table", activePolicy.Resource.RunID)
+			}
+			corrSecondary = sqlCorrStore
+		}
+		corrSink, cErr := correlation.NewMultiSink(corrLogPath, corrSecondary)
+		if cErr != nil {
+			log.Fatalf("[correlation] initializing correlation sink: %v", cErr)
+		}
+		if sqlCorrStore != nil {
+			corrSink.SetInvalidationHook(func(id, status, reason string) {
+				_ = sqlCorrStore.UpsertRunManifest(id, status, reason)
+			})
+		}
+
+		corrEngine = correlation.NewEngine(correlation.Config{
+			Enabled:              true,
+			RunID:                activePolicy.Resource.RunID,
+			PreEventWindow:       cCfg.PreEventWindow,
+			ObservationWindow:    cCfg.ObservationWindow,
+			PostEventWindow:      cCfg.PostEventWindow,
+			MinBaselineSamples:   cCfg.MinBaselineSamples,
+			BaselineHistoryLimit: cCfg.BaselineHistoryLimit,
+			MaxSampleAge:         cCfg.MaxSampleAge,
+			EvalInterval:         cCfg.EvalInterval,
+			ZScoreThreshold:      cCfg.ZScoreThreshold,
+			IORatioThreshold:     cCfg.IORatioThreshold,
+			PSIThresholdPct:      cCfg.PSIThresholdPct,
+			ScoreThreshold:       cCfg.ScoreThreshold,
+			SharedHostKernel:     cCfg.SharedHostKernel,
+			SharedBlockDevice:    cCfg.SharedBlockDevice,
+		}, corrSink)
+		exporter.SetCorrelationMetricsProvider(corrEngine)
+
+		corrCtx, corrCancel := context.WithCancel(context.Background())
+		corrDone := make(chan struct{})
+		go func() {
+			defer close(corrDone)
+			corrEngine.Run(corrCtx)
+		}()
+		log.Printf("[correlation] Gate G3 cross-tenant impact engine active (run_id=%s, pre=%s, obs=%s, post=%s, min_base=%d, jsonl=%q)",
+			activePolicy.Resource.RunID, cCfg.PreEventWindow, cCfg.ObservationWindow, cCfg.PostEventWindow, cCfg.MinBaselineSamples, corrLogPath)
+
+		var corrStopOnce sync.Once
+		stopCorrelationEngine = func() {
+			corrStopOnce.Do(func() {
+				corrCancel()
+				select {
+				case <-corrDone:
+				case <-time.After(3 * time.Second):
+					if sqlCorrStore != nil {
+						_ = sqlCorrStore.UpsertRunManifest(activePolicy.Resource.RunID, "invalid_shutdown_timeout", "correlation engine exceeded 3s shutdown timeout")
+					}
+					log.Printf("[correlation] ERROR: correlation engine exceeded 3s shutdown timeout; run marked invalidated")
+				}
+				cAcc := corrEngine.SnapshotAccounting()
+				if splitInv, splitRsn := corrSink.IsSplitWriteInvalidated(); splitInv && sqlCorrStore != nil {
+					_ = sqlCorrStore.UpsertRunManifest(activePolicy.Resource.RunID, "invalid_split_write", splitRsn)
+				}
+				cJSON, _ := json.Marshal(cAcc)
+				log.Printf("[correlation] Final engine accounting: %s", string(cJSON))
+				if closeErr := corrSink.Close(); closeErr != nil {
+					log.Printf("[correlation] warning: closing correlation sink: %v", closeErr)
+				}
+			})
+		}
+		// LIFO order: stopResourceSampler() runs BEFORE stopCorrelationEngine(), which runs BEFORE exporter.Close().
+		defer stopCorrelationEngine()
+	}
+	_ = stopCorrelationEngine
+
 	// 9b. Initialize Isolated Gate G2 Resource & PSI Sampler (decoupled from eBPF event pipeline)
 	var stopResourceSampler func()
 	if resActive {
 		rCfg := activePolicy.Resource
 		resLogPath := activePolicy.Export.JSONL.ResourcesLog
 		var sqliteSink resource.SampleSink
-		if sqlStore := exporter.SQLite(); sqlStore != nil {
-			if hasRun, err := sqlStore.HasResourceRunID(rCfg.RunID); err == nil && hasRun {
+		var resSinkErr error
+		var sqlManifestStore = exporter.SQLite()
+		if sqlManifestStore != nil {
+			if hasRun, err := sqlManifestStore.HasResourceRunID(rCfg.RunID); err == nil && hasRun {
 				log.Fatalf("[resource] run_id %q already present in database", rCfg.RunID)
 			}
-			sqliteSink = sqlStore
+			_ = sqlManifestStore.UpsertRunManifest(rCfg.RunID, "running", "")
+			sqliteSink = sqlManifestStore
 		}
-		resSink, err := resource.NewMultiSink(resLogPath, sqliteSink)
-		if err != nil {
-			log.Fatalf("[resource] initializing resource sink: %v", err)
+		resSink, resSinkErr := resource.NewMultiSink(resLogPath, sqliteSink)
+		if resSinkErr != nil {
+			log.Fatalf("[resource] initializing resource sink: %v", resSinkErr)
+		}
+		_ = resSinkErr
+		if sqlManifestStore != nil {
+			resSink.SetInvalidationHook(func(id, status, reason string) {
+				_ = sqlManifestStore.UpsertRunManifest(id, status, reason)
+			})
 		}
 
 		var tp resource.TargetProvider
@@ -418,6 +530,11 @@ func main() {
 			MaxSamples:  rCfg.MaxSamples,
 			MaxDuration: rCfg.MaxDuration,
 		}, tp, resSink)
+		if corrEngine != nil {
+			resSampler.SetSampleObserver(func(s resource.ResourceSample) {
+				corrEngine.ObserveSample(s)
+			})
+		}
 		exporter.SetResourceMetricsProvider(resSampler)
 
 		resCtx, resCancel := context.WithCancel(ctx)
@@ -433,12 +550,28 @@ func main() {
 		stopResourceSampler = func() {
 			stopOnce.Do(func() {
 				resCancel()
+				timedOut := false
 				select {
 				case <-resDone:
 				case <-time.After(3 * time.Second):
-					log.Printf("[resource] warning: resource sampler did not stop within shutdown timeout")
+					timedOut = true
+					resSampler.MarkShutdownTimedOut("resource sampler exceeded 3s shutdown drain timeout")
+					log.Printf("[resource] ERROR: resource sampler did not stop within shutdown timeout; marking run invalidated")
 				}
 				rAcc := resSampler.SnapshotAccounting()
+				splitInv, splitReason := resSink.IsSplitWriteInvalidated()
+				if sqlManifestStore != nil {
+					switch {
+					case splitInv:
+						_ = sqlManifestStore.UpsertRunManifest(rCfg.RunID, "invalid_split_write", splitReason)
+					case timedOut || rAcc.ShutdownTimedOut:
+						_ = sqlManifestStore.UpsertRunManifest(rCfg.RunID, "invalid_shutdown_timeout", rAcc.InvalidationReason)
+					case rAcc.PersistenceFailures > 0 || rAcc.RunInvalidated:
+						_ = sqlManifestStore.UpsertRunManifest(rCfg.RunID, "invalid_persistence", rAcc.InvalidationReason)
+					default:
+						_ = sqlManifestStore.UpsertRunManifest(rCfg.RunID, "valid", "")
+					}
+				}
 				rJSON, _ := json.Marshal(rAcc)
 				log.Printf("[resource] Final sampler accounting: %s", string(rJSON))
 				if closeErr := resSink.Close(); closeErr != nil {
@@ -534,6 +667,9 @@ func main() {
 			if err := exporter.ExportAlert(alert); err != nil {
 				log.Printf("[export] error persisting alert %s: %v", alert.ID, err)
 			}
+			if corrEngine != nil && !duringDrain {
+				corrEngine.ObserveAlert(alert)
+			}
 		}
 
 		if liveMon == nil && !duringDrain {
@@ -544,6 +680,9 @@ func main() {
 			accounting.ProcessingFailures.Add(1)
 		} else {
 			accounting.EventsProcessed.Add(1)
+			if corrEngine != nil && !duringDrain {
+				corrEngine.ObserveEvent(event)
+			}
 		}
 	}
 

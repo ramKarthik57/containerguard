@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/policy"
@@ -31,12 +32,18 @@ type ResourceMetricsProvider interface {
 	SnapshotAccounting() resource.SamplerAccounting
 }
 
+// CorrelationMetricsProvider exposes Gate G3 correlation counters to Prometheus cleanly.
+type CorrelationMetricsProvider interface {
+	SnapshotAccounting() correlation.EngineAccounting
+}
+
 // MultiSinkExporter coordinates writing to JSONL files, Prometheus metrics, and webhooks.
 type MultiSinkExporter struct {
 	mu                   sync.Mutex
 	cfg                  policy.ExportConfig
 	metricsProv          MetricsProvider
 	resourceProv         ResourceMetricsProvider
+	corrProv             CorrelationMetricsProvider
 	accounting           *telemetry.TelemetryAccounting
 	eventsFile           *os.File
 	alertsFile           *os.File
@@ -137,6 +144,13 @@ func (e *MultiSinkExporter) SetResourceMetricsProvider(rp ResourceMetricsProvide
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.resourceProv = rp
+}
+
+// SetCorrelationMetricsProvider attaches an optional Gate G3 correlation engine for Prometheus exposition.
+func (e *MultiSinkExporter) SetCorrelationMetricsProvider(cp CorrelationMetricsProvider) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.corrProv = cp
 }
 
 // PersistenceStats returns cumulative persistence counters across all sinks.
@@ -457,6 +471,7 @@ func (e *MultiSinkExporter) handlePrometheusMetrics(w http.ResponseWriter, r *ht
 
 	e.mu.Lock()
 	rp := e.resourceProv
+	cp := e.corrProv
 	e.mu.Unlock()
 	if rp != nil {
 		rs := rp.SnapshotAccounting()
@@ -471,6 +486,20 @@ func (e *MultiSinkExporter) handlePrometheusMetrics(w http.ResponseWriter, r *ht
 		fmt.Fprintf(w, "# HELP containerguard_resource_counter_resets_total Total container counter resets or instance transitions\n")
 		fmt.Fprintf(w, "# TYPE containerguard_resource_counter_resets_total counter\n")
 		fmt.Fprintf(w, "containerguard_resource_counter_resets_total %d\n", rs.CounterResets)
+	}
+	if cp != nil {
+		cs := cp.SnapshotAccounting()
+		fmt.Fprintf(w, "\n# HELP containerguard_correlations_emitted_total Total Gate G3 cross-tenant correlation assessments emitted\n")
+		fmt.Fprintf(w, "# TYPE containerguard_correlations_emitted_total counter\n")
+		fmt.Fprintf(w, "containerguard_correlations_emitted_total %d\n\n", cs.CorrelationsEmitted)
+
+		fmt.Fprintf(w, "# HELP containerguard_correlation_queue_drops_total Non-blocking queue drops in correlation engine\n")
+		fmt.Fprintf(w, "# TYPE containerguard_correlation_queue_drops_total counter\n")
+		fmt.Fprintf(w, "containerguard_correlation_queue_drops_total %d\n\n", cs.QueueDrops)
+
+		fmt.Fprintf(w, "# HELP containerguard_correlation_persistence_failures_total Correlation sink persistence failures\n")
+		fmt.Fprintf(w, "# TYPE containerguard_correlation_persistence_failures_total counter\n")
+		fmt.Fprintf(w, "containerguard_correlation_persistence_failures_total %d\n", cs.PersistenceFailures)
 	}
 }
 

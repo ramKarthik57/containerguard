@@ -12,6 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/resource"
@@ -209,6 +210,44 @@ func (s *SQLiteStorage) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_resource_run_seq ON resource_samples(run_id, sequence);
 	CREATE INDEX IF NOT EXISTS idx_resource_tenant ON resource_samples(tenant, namespace, pod_name);
 	CREATE INDEX IF NOT EXISTS idx_resource_container ON resource_samples(container_id, cgroup_id);
+
+	CREATE TABLE IF NOT EXISTS run_manifests (
+		run_id TEXT PRIMARY KEY,
+		status TEXT NOT NULL,
+		invalidation_reason TEXT DEFAULT '',
+		updated_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS correlations (
+		correlation_id TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL,
+		sequence INTEGER NOT NULL,
+		timestamp TEXT NOT NULL,
+		classification TEXT NOT NULL,
+		confidence TEXT NOT NULL,
+		heuristic_impact_index REAL DEFAULT 0,
+		source_container_id TEXT NOT NULL,
+		source_container_name TEXT DEFAULT '',
+		source_namespace TEXT DEFAULT '',
+		source_pod TEXT DEFAULT '',
+		source_node TEXT DEFAULT '',
+		source_tenant TEXT DEFAULT '',
+		affected_container_id TEXT NOT NULL,
+		affected_container_name TEXT DEFAULT '',
+		affected_namespace TEXT DEFAULT '',
+		affected_pod TEXT DEFAULT '',
+		affected_node TEXT DEFAULT '',
+		affected_tenant TEXT DEFAULT '',
+		shared_node INTEGER NOT NULL,
+		source_precedes INTEGER NOT NULL,
+		recovery_observed INTEGER NOT NULL,
+		trigger_kind TEXT NOT NULL,
+		trigger_rule_id TEXT DEFAULT '',
+		evidence_summary TEXT NOT NULL,
+		raw_json TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_corr_run_seq ON correlations(run_id, sequence);
+	CREATE INDEX IF NOT EXISTS idx_corr_class_tenants ON correlations(classification, source_tenant, affected_tenant);
 	`
 	_, err := s.db.Exec(resourceSchema)
 	return err
@@ -586,6 +625,107 @@ func (s *SQLiteStorage) HasResourceRunID(runID string) (bool, error) {
 	defer s.mu.Unlock()
 	var hit int
 	err := s.db.QueryRow("SELECT 1 FROM resource_samples WHERE run_id = ? LIMIT 1", runID).Scan(&hit)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// UpsertRunManifest records or updates the validity status of an experimental run.
+func (s *SQLiteStorage) UpsertRunManifest(runID, status, reason string) error {
+	if runID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(
+		`INSERT INTO run_manifests (run_id, status, invalidation_reason, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(run_id) DO UPDATE SET
+		   status = excluded.status,
+		   invalidation_reason = excluded.invalidation_reason,
+		   updated_at = excluded.updated_at;`,
+		runID, status, reason, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+// GetRunManifest retrieves the recorded manifest status for runID.
+func (s *SQLiteStorage) GetRunManifest(runID string) (status, reason string, found bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err = s.db.QueryRow("SELECT status, invalidation_reason FROM run_manifests WHERE run_id = ?", runID).Scan(&status, &reason)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return status, reason, true, nil
+}
+
+// IsRunValidForResearch returns true only if runID has manifest status "valid".
+func (s *SQLiteStorage) IsRunValidForResearch(runID string) (bool, string, error) {
+	status, reason, found, err := s.GetRunManifest(runID)
+	if err != nil {
+		return false, err.Error(), err
+	}
+	if !found {
+		return false, "run manifest not found", nil
+	}
+	if status != "valid" {
+		if reason == "" {
+			reason = "status=" + status
+		}
+		return false, reason, nil
+	}
+	return true, "", nil
+}
+
+// WriteCorrelation persists a Gate G3 cross-tenant correlation record into correlations table.
+func (s *SQLiteStorage) WriteCorrelation(rec *correlation.CorrelationRecord) error {
+	if rec == nil {
+		return nil
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	boolInt := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(
+		`INSERT INTO correlations (
+			correlation_id, run_id, sequence, timestamp, classification, confidence, heuristic_impact_index,
+			source_container_id, source_container_name, source_namespace, source_pod, source_node, source_tenant,
+			affected_container_id, affected_container_name, affected_namespace, affected_pod, affected_node, affected_tenant,
+			shared_node, source_precedes, recovery_observed, trigger_kind, trigger_rule_id, evidence_summary, raw_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		rec.CorrelationID, rec.RunID, rec.Sequence, rec.Timestamp.Format(time.RFC3339Nano),
+		string(rec.Classification), string(rec.Confidence), rec.HeuristicImpactIndex,
+		rec.Source.ContainerID, rec.Source.ContainerName, rec.Source.Namespace, rec.Source.PodName, rec.Source.NodeName, rec.Source.Tenant,
+		rec.Affected.ContainerID, rec.Affected.ContainerName, rec.Affected.Namespace, rec.Affected.PodName, rec.Affected.NodeName, rec.Affected.Tenant,
+		boolInt(rec.SharedNode), boolInt(rec.SourcePrecedesAffected), boolInt(rec.RecoveryObserved),
+		rec.TriggerKind, rec.TriggerRuleID, rec.EvidenceSummary, string(data),
+	)
+	return err
+}
+
+// HasCorrelationRunID reports whether SQLite already holds correlations for runID.
+func (s *SQLiteStorage) HasCorrelationRunID(runID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var hit int
+	err := s.db.QueryRow("SELECT 1 FROM correlations WHERE run_id = ? LIMIT 1", runID).Scan(&hit)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}

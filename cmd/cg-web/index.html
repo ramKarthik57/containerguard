@@ -343,6 +343,49 @@
       </div>
     </div>
 
+    <!-- Section 4B: Gate G3 Cross-Tenant Impact Correlation (Audit-Only Explainable View) -->
+    <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
+      <div class="flex flex-col md:flex-row md:items-center justify-between pb-3 border-b border-slate-200 gap-3">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
+            <svg class="w-4 h-4 text-rose-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+            Cross-Tenant Impact Correlation (Gate G3 &bull; Audit-Only)
+          </h3>
+          <p class="text-xs text-slate-500">Time-aligned workload deviations vs pre-event baselines. Heuristic Impact Index is non-probabilistic; temporal coincidence &ne; causal proof.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="corr-filter-class" onchange="fetchCorrelations()" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
+            <option value="">All Classifications</option>
+            <option value="potential_resource_contention">potential_resource_contention</option>
+            <option value="cross_tenant_temporal_association">cross_tenant_temporal_association</option>
+            <option value="same_tenant_activity">same_tenant_activity</option>
+            <option value="insufficient_evidence">insufficient_evidence</option>
+            <option value="unrelated_or_independent">unrelated_or_independent</option>
+          </select>
+          <select id="corr-filter-tenant" onchange="fetchCorrelations()" class="text-xs px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
+            <option value="">All Tenants</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto max-h-80 custom-scroll mt-3">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead class="text-[10px] uppercase text-slate-500 bg-slate-50 sticky top-0 border-b border-slate-200">
+            <tr>
+              <th class="pb-2.5 px-3">Source Workload &rarr; Affected Tenant</th>
+              <th class="pb-2.5 px-3">Classification</th>
+              <th class="pb-2.5 px-3">Key Deviations</th>
+              <th class="pb-2.5 px-3">Heuristic Index / Confidence</th>
+              <th class="pb-2.5 px-3">Evidence &amp; Limitations</th>
+            </tr>
+          </thead>
+          <tbody id="correlations-body" class="divide-y divide-slate-100 font-mono text-slate-700">
+            <tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">Awaiting cross-tenant correlation assessments...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- Section 5: Bounded Allowlisted Evidence Explorer -->
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
@@ -365,6 +408,7 @@
           <button onclick="runPreset('events')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Events</button>
           <button onclick="runPreset('k8s_tenants')" class="text-xs px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium transition">K8s Tenants</button>
           <button onclick="runPreset('resources')" class="text-xs px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium transition">Resources</button>
+          <button onclick="runPreset('correlations')" class="text-xs px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-medium transition">Correlations</button>
           <button onclick="runPreset('summary')" class="text-xs px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition">Rule Summary</button>
         </div>
       </div>
@@ -837,17 +881,74 @@
       }
     }
 
+    async function fetchCorrelations() {
+      try {
+        const cls = document.getElementById('corr-filter-class').value;
+        const ten = document.getElementById('corr-filter-tenant').value;
+        const params = new URLSearchParams({ limit: '40' });
+        if (cls) params.set('classification', cls);
+        if (ten) params.set('tenant', ten);
+        const res = await fetch('/api/correlations?' + params.toString());
+        const data = await res.json();
+        const tbody = document.getElementById('correlations-body');
+        if (!data.available) {
+          tbody.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">Correlations table not present in current SQLite DB (enable -correlate).</td></tr>';
+          return;
+        }
+        const tSel = document.getElementById('corr-filter-tenant');
+        const curT = tSel.value;
+        tSel.innerHTML = '<option value="">All Tenants</option>' + (data.tenants || []).sort().map(t => `<option value="${escapeHtml(t)}" ${t === curT ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('');
+
+        const rows = data.correlations || [];
+        if (rows.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="py-6 text-center text-slate-400 font-sans">No cross-tenant correlation records match the selected filters.</td></tr>';
+          return;
+        }
+        const clsBadge = {
+          'potential_resource_contention': 'bg-rose-100 text-rose-800 border-rose-200',
+          'cross_tenant_temporal_association': 'bg-amber-100 text-amber-800 border-amber-200',
+          'same_tenant_activity': 'bg-sky-100 text-sky-800 border-sky-200',
+          'insufficient_evidence': 'bg-slate-200 text-slate-700 border-slate-300',
+          'unrelated_or_independent': 'bg-emerald-50 text-emerald-700 border-emerald-200',
+        };
+        tbody.innerHTML = rows.map(c => {
+          const src = c.source || {};
+          const aff = c.affected || {};
+          const badge = clsBadge[c.classification] || 'bg-slate-100 text-slate-700 border-slate-200';
+          const devs = (c.deviations || []).filter(d => d.valid && Math.abs(d.z_score) >= 1.5).slice(0, 3)
+            .map(d => `${escapeHtml(d.subject)}:${escapeHtml(d.metric_name)} ${Number(d.baseline_mean).toFixed(2)}&rarr;${Number(d.observed_mean).toFixed(2)} (z=${Number(d.z_score).toFixed(1)})`).join('<br>') || 'within baseline';
+          const alt = (c.alternative_explanations && c.alternative_explanations[0]) ? c.alternative_explanations[0] : '';
+          return `
+            <tr class="hover:bg-slate-50 transition">
+              <td class="py-2.5 px-3">
+                <div class="font-semibold text-slate-900">${escapeHtml(src.pod_name || src.container_name)} (${escapeHtml(src.tenant)}) &rarr; ${escapeHtml(aff.pod_name || aff.container_name)} (${escapeHtml(aff.tenant)})</div>
+                <div class="text-[10px] text-slate-500">Node: ${escapeHtml(src.node_name)} / ${escapeHtml(aff.node_name)} (shared=${c.shared_node}) &bull; Trigger=${escapeHtml(c.trigger_kind)} ${escapeHtml(c.trigger_rule_id || '')}</div>
+              </td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badge}">${escapeHtml(c.classification)}</span></td>
+              <td class="py-2.5 px-3 text-[11px]">${devs}</td>
+              <td class="py-2.5 px-3">${Number(c.heuristic_impact_index || 0).toFixed(3)} / <span class="uppercase font-bold">${escapeHtml(c.confidence)}</span></td>
+              <td class="py-2.5 px-3 font-sans text-[11px] max-w-xs"><div>${escapeHtml(c.evidence_summary)}</div><div class="text-[10px] text-slate-400 mt-0.5">${escapeHtml(alt)}</div></td>
+            </tr>
+          `;
+        }).join('');
+      } catch (e) {
+        console.error("fetchCorrelations error", e);
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       setupSSE();
       fetchEvents();
       fetchAlerts();
       fetchMitigations();
       fetchResources();
+      fetchCorrelations();
       fetchStatus();
       setInterval(fetchEvents, 3000);
       setInterval(fetchAlerts, 3000);
       setInterval(fetchMitigations, 3000);
       setInterval(fetchResources, 3000);
+      setInterval(fetchCorrelations, 3000);
     });
   </script>
 </body>

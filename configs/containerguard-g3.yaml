@@ -1,0 +1,144 @@
+version: "v2"
+
+daemon:
+  metrics_interval: 5s
+  pending_ttl: 2s
+  ringbuf_size_kb: 16384
+  log_level: "info"
+
+mitigation:
+  enabled: true
+  mode: "audit"
+  default_action: "alert"
+  cooldown: 5s
+  allow_cgroup_kill_escalation: false
+
+export:
+  jsonl:
+    events_log: "exec_paths_events.jsonl"
+    alerts_log: "exec_paths_alerts.jsonl"
+    mitigations_log: "exec_paths_mitigations.jsonl"
+    resources_log: "resource_samples.jsonl"
+    correlations_log: "correlations.jsonl"
+  sqlite:
+    enabled: true
+    path: "docs/evidence/containerguard_evidence.db"
+  prometheus:
+    enabled: true
+    listen_addr: "127.0.0.1:9115"
+    path: "/metrics"
+  webhook:
+    enabled: false
+
+kubernetes:
+  enabled: true
+  in_cluster: false
+  kubeconfig_path: "/home/ram/.kube/containerguard-g1.kubeconfig"
+  cluster_name: "containerguard-g1"
+  cgroup_root: "/sys/fs/cgroup"
+  sync_interval: 2s
+  metadata_ttl: 15s
+  ignore_external_clusters: true
+  allow_pod_label_fallback: false
+  tenant_namespace_label_keys:
+    - "containerguard.io/tenant"
+  tenant_namespace_map:
+    kube-system: "cluster-system"
+    local-path-storage: "cluster-storage"
+    cg-tenant-alpha: "alpha-corp"
+    cg-tenant-beta: "beta-payments"
+
+resource:
+  enabled: true
+  interval: 1s
+  cgroup_root: "/sys/fs/cgroup"
+  max_samples: 10000
+  max_duration: 30m
+  require_bounds: true
+
+correlation:
+  enabled: true
+  pre_event_window: 6s
+  observation_window: 5s
+  post_event_window: 5s
+  min_baseline_samples: 3
+  baseline_history_limit: 120
+  max_sample_age: 5s
+  eval_interval: 1s
+  z_score_threshold: 2.0
+  io_ratio_threshold: 3.0
+  psi_threshold_pct: 5.0
+  score_threshold: 0.40
+  shared_host_kernel: true
+  shared_block_device: true
+
+rules:
+  - id: "CG-RULE-001"
+    name: "Container Escape or Privilege Escalation Binary"
+    severity: "CRITICAL"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1611", "T1548"]
+    conditions:
+      container_only: true
+      match_binaries: ["nsenter", "unshare", "mount", "umount", "chroot", "capsh", "modprobe", "insmod"]
+
+  - id: "CG-RULE-002"
+    name: "Execution from Writable / Ephemeral Directory"
+    severity: "HIGH"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1059", "T1204"]
+    conditions:
+      container_only: true
+      path_prefixes: ["/tmp/", "/dev/shm/", "/var/tmp/", "/run/"]
+
+  - id: "CG-RULE-003"
+    name: "Interactive Shell Ingress"
+    severity: "MEDIUM"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1059.004"]
+    conditions:
+      container_only: true
+      match_binaries: ["sh", "bash", "ash", "dash", "zsh"]
+
+  - id: "CG-RULE-004"
+    name: "SETUID Execution Anomaly"
+    severity: "HIGH"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1548.001"]
+    conditions:
+      container_only: true
+      require_setuid_flag: true
+
+  - id: "CG-RULE-005"
+    name: "Fileless Execution via Empty Path"
+    severity: "HIGH"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1620"]
+    conditions:
+      container_only: true
+      require_empty_path_flag: true
+
+  - id: "CG-RULE-006"
+    name: "Living-off-the-Land Reconnaissance"
+    severity: "LOW"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1082", "T1016"]
+    conditions:
+      container_only: true
+      match_binaries: ["whoami", "id", "uname", "hostname", "ip", "ss", "netstat", "ps", "env"]
+
+  - id: "CG-RULE-007"
+    name: "Reverse Shell & Network Pivoting"
+    severity: "CRITICAL"
+    enabled: true
+    mitigation_action: "alert"
+    mitre_attack: ["T1059", "T1071"]
+    conditions:
+      container_only: true
+      match_binaries: ["nc", "ncat", "socat", "curl", "wget"]

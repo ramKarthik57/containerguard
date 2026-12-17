@@ -33,20 +33,40 @@ type MitigationConfig struct {
 
 // JSONLExportConfig defines paths for JSON lines storage.
 type JSONLExportConfig struct {
-	EventsLog      string `yaml:"events_log"`
-	AlertsLog      string `yaml:"alerts_log"`
-	MitigationsLog string `yaml:"mitigations_log"`
-	ResourcesLog   string `yaml:"resources_log"`
+	EventsLog       string `yaml:"events_log"`
+	AlertsLog       string `yaml:"alerts_log"`
+	MitigationsLog  string `yaml:"mitigations_log"`
+	ResourcesLog    string `yaml:"resources_log"`
+	CorrelationsLog string `yaml:"correlations_log"`
 }
 
 // ResourceConfig configures bounded, read-only cgroup v2 CPU, memory, I/O, and PSI telemetry sampling.
 type ResourceConfig struct {
-	Enabled     bool          `yaml:"enabled"`
-	Interval    time.Duration `yaml:"interval"`
-	RunID       string        `yaml:"run_id"`
-	CgroupRoot  string        `yaml:"cgroup_root"`
-	MaxSamples  uint64        `yaml:"max_samples"`
-	MaxDuration time.Duration `yaml:"max_duration"`
+	Enabled       bool          `yaml:"enabled"`
+	Interval      time.Duration `yaml:"interval"`
+	RunID         string        `yaml:"run_id"`
+	CgroupRoot    string        `yaml:"cgroup_root"`
+	MaxSamples    uint64        `yaml:"max_samples"`
+	MaxDuration   time.Duration `yaml:"max_duration"`
+	RequireBounds bool          `yaml:"require_bounds"`
+}
+
+// CorrelationConfig configures Gate G3 read-only cross-tenant impact correlation.
+type CorrelationConfig struct {
+	Enabled              bool          `yaml:"enabled"`
+	PreEventWindow       time.Duration `yaml:"pre_event_window"`
+	ObservationWindow    time.Duration `yaml:"observation_window"`
+	PostEventWindow      time.Duration `yaml:"post_event_window"`
+	MinBaselineSamples   int           `yaml:"min_baseline_samples"`
+	BaselineHistoryLimit int           `yaml:"baseline_history_limit"`
+	MaxSampleAge         time.Duration `yaml:"max_sample_age"`
+	EvalInterval         time.Duration `yaml:"eval_interval"`
+	ZScoreThreshold      float64       `yaml:"z_score_threshold"`
+	IORatioThreshold     float64       `yaml:"io_ratio_threshold"`
+	PSIThresholdPct      float64       `yaml:"psi_threshold_pct"`
+	ScoreThreshold       float64       `yaml:"score_threshold"`
+	SharedHostKernel     bool          `yaml:"shared_host_kernel"`
+	SharedBlockDevice    bool          `yaml:"shared_block_device"`
 }
 
 // PrometheusConfig defines Prometheus metrics server configuration.
@@ -118,13 +138,14 @@ type KubernetesConfig struct {
 
 // Config represents the top-level ContainerGuard policy configuration.
 type Config struct {
-	Version    string           `yaml:"version"`
-	Daemon     DaemonConfig     `yaml:"daemon"`
-	Mitigation MitigationConfig `yaml:"mitigation"`
-	Export     ExportConfig     `yaml:"export"`
-	Kubernetes KubernetesConfig `yaml:"kubernetes"`
-	Resource   ResourceConfig   `yaml:"resource"`
-	Rules      []RuleDefinition `yaml:"rules"`
+	Version     string            `yaml:"version"`
+	Daemon      DaemonConfig      `yaml:"daemon"`
+	Mitigation  MitigationConfig  `yaml:"mitigation"`
+	Export      ExportConfig      `yaml:"export"`
+	Kubernetes  KubernetesConfig  `yaml:"kubernetes"`
+	Resource    ResourceConfig    `yaml:"resource"`
+	Correlation CorrelationConfig `yaml:"correlation"`
+	Rules       []RuleDefinition  `yaml:"rules"`
 }
 
 // DefaultConfig provides conservative defaults.
@@ -191,6 +212,22 @@ func DefaultConfig() *Config {
 			CgroupRoot:  "/sys/fs/cgroup",
 			MaxSamples:  0,
 			MaxDuration: 0,
+		},
+		Correlation: CorrelationConfig{
+			Enabled:              false,
+			PreEventWindow:       10 * time.Second,
+			ObservationWindow:    6 * time.Second,
+			PostEventWindow:      6 * time.Second,
+			MinBaselineSamples:   3,
+			BaselineHistoryLimit: 120,
+			MaxSampleAge:         5 * time.Second,
+			EvalInterval:         1 * time.Second,
+			ZScoreThreshold:      2.5,
+			IORatioThreshold:     3.0,
+			PSIThresholdPct:      5.0,
+			ScoreThreshold:       0.45,
+			SharedHostKernel:     true,
+			SharedBlockDevice:    true,
 		},
 		Rules: nil,
 	}
@@ -297,8 +334,25 @@ func Validate(cfg *Config) error {
 		if cfg.Resource.MaxDuration < 0 {
 			return fmt.Errorf("resource.max_duration cannot be negative")
 		}
+		if (cfg.Resource.RequireBounds || cfg.Correlation.Enabled) && cfg.Resource.MaxSamples == 0 && cfg.Resource.MaxDuration == 0 {
+			return fmt.Errorf("bounded Gate G3/research execution requires positive resource.max_samples or resource.max_duration")
+		}
 		if cfg.Resource.RunID != "" && (strings.Contains(cfg.Resource.RunID, "..") || strings.ContainsAny(cfg.Resource.RunID, "/\\ ")) {
 			return fmt.Errorf("resource.run_id %q contains forbidden path characters", cfg.Resource.RunID)
+		}
+	}
+	if cfg.Correlation.Enabled {
+		if !cfg.Resource.Enabled {
+			return fmt.Errorf("correlation.enabled requires resource.enabled=true")
+		}
+		if cfg.Correlation.PreEventWindow <= 0 || cfg.Correlation.ObservationWindow <= 0 || cfg.Correlation.PostEventWindow < 0 {
+			return fmt.Errorf("correlation windows must have positive pre_event_window and observation_window and non-negative post_event_window")
+		}
+		if cfg.Correlation.MinBaselineSamples < 2 {
+			return fmt.Errorf("correlation.min_baseline_samples must be >= 2 (got %d)", cfg.Correlation.MinBaselineSamples)
+		}
+		if cfg.Correlation.MaxSampleAge <= 0 {
+			return fmt.Errorf("correlation.max_sample_age must be positive")
 		}
 	}
 

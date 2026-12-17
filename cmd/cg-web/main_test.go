@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/resource"
@@ -428,5 +429,54 @@ func TestWebResourceTelemetryAndFilters(t *testing.T) {
 	handler.ServeHTTP(recMiss, reqMiss)
 	if recMiss.Code != http.StatusOK || !strings.Contains(recMiss.Body.String(), `"count":0`) {
 		t.Fatalf("expected 0 matching samples for nonexistent tenant filter, got: %s", recMiss.Body.String())
+	}
+}
+
+func TestWebCorrelationsEndpointAndPreset(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "g3_corr.db")
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage: %v", err)
+	}
+	if err := store.WriteCorrelation(&correlation.CorrelationRecord{
+		CorrelationID:          "run_g3-corr-000001-a-b",
+		RunID:                  "run_g3",
+		Sequence:               1,
+		Timestamp:              time.Now().UTC(),
+		Classification:         correlation.ClassPotentialResourceContention,
+		Confidence:             correlation.ConfidenceHigh,
+		HeuristicImpactIndex:   0.712,
+		Source:                 correlation.WorkloadRef{ContainerID: "a1", PodName: "alpha-burst", NodeName: "w1", Tenant: "alpha-corp"},
+		Affected:               correlation.WorkloadRef{ContainerID: "b1", PodName: "beta-victim", NodeName: "w1", Tenant: "beta-payments"},
+		SharedNode:             true,
+		SourcePrecedesAffected: true,
+		RecoveryObserved:       true,
+		TriggerKind:            "security_alert",
+		TriggerRuleID:          "CG-RULE-002",
+		EvidenceSummary:        "Potential same-node contention alpha-corp -> beta-payments",
+		Mode:                   "audit",
+	}); err != nil {
+		t.Fatalf("WriteCorrelation: %v", err)
+	}
+	_ = store.Close()
+
+	srv := NewServer(Config{BindAddr: "127.0.0.1", Port: 8080, DBPath: dbPath})
+	srv.initDB()
+	defer srv.db.Close()
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/correlations?classification=potential_resource_contention&tenant=beta-payments", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"alpha-burst"`) || !strings.Contains(rec.Body.String(), `"heuristic_impact_index":0.712`) {
+		t.Fatalf("unexpected /api/correlations response (code=%d): %s", rec.Code, rec.Body.String())
+	}
+
+	pReq := httptest.NewRequest(http.MethodGet, "/api/query?preset=correlations&limit=5", nil)
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), `"potential_resource_contention"`) {
+		t.Fatalf("unexpected ?preset=correlations response (code=%d): %s", pRec.Code, pRec.Body.String())
 	}
 }
