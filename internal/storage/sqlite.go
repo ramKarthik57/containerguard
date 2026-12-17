@@ -12,6 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"cg-smoke-test/internal/containment"
 	"cg-smoke-test/internal/correlation"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
@@ -248,6 +249,26 @@ func (s *SQLiteStorage) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_corr_run_seq ON correlations(run_id, sequence);
 	CREATE INDEX IF NOT EXISTS idx_corr_class_tenants ON correlations(classification, source_tenant, affected_tenant);
+
+	CREATE TABLE IF NOT EXISTS containment_actions (
+		action_id TEXT PRIMARY KEY,
+		run_id TEXT NOT NULL,
+		sequence INTEGER NOT NULL,
+		timestamp TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		status TEXT NOT NULL,
+		correlation_id TEXT NOT NULL,
+		target_container_id TEXT NOT NULL,
+		target_pod TEXT DEFAULT '',
+		target_tenant TEXT DEFAULT '',
+		action TEXT NOT NULL,
+		proposed_cpu_max TEXT DEFAULT '',
+		orig_cpu_max TEXT DEFAULT '',
+		restored_cpu_max TEXT DEFAULT '',
+		rollback_reason TEXT DEFAULT '',
+		raw_json TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_contain_run_seq ON containment_actions(run_id, sequence);
 	`
 	_, err := s.db.Exec(resourceSchema)
 	return err
@@ -716,6 +737,32 @@ func (s *SQLiteStorage) WriteCorrelation(rec *correlation.CorrelationRecord) err
 		rec.Affected.ContainerID, rec.Affected.ContainerName, rec.Affected.Namespace, rec.Affected.PodName, rec.Affected.NodeName, rec.Affected.Tenant,
 		boolInt(rec.SharedNode), boolInt(rec.SourcePrecedesAffected), boolInt(rec.RecoveryObserved),
 		rec.TriggerKind, rec.TriggerRuleID, rec.EvidenceSummary, string(data),
+	)
+	return err
+}
+
+// WriteContainmentAction persists a Gate G4 reversible containment or dry-run audit record.
+func (s *SQLiteStorage) WriteContainmentAction(rec *containment.ContainmentRecord) error {
+	if rec == nil {
+		return nil
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(
+		`INSERT INTO containment_actions (
+			action_id, run_id, sequence, timestamp, mode, status, correlation_id,
+			target_container_id, target_pod, target_tenant, action, proposed_cpu_max,
+			orig_cpu_max, restored_cpu_max, rollback_reason, raw_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		rec.ActionID, rec.RunID, rec.Sequence, rec.Timestamp.Format(time.RFC3339Nano),
+		string(rec.Mode), string(rec.Status), rec.CorrelationID,
+		rec.TargetContainerID, rec.TargetPodName, rec.TargetTenant, string(rec.Action),
+		rec.ProposedCPUMax, rec.OriginalSnapshot.CPUMaxRaw, rec.RestoredSnapshot.CPUMaxRaw,
+		rec.RollbackReason, string(data),
 	)
 	return err
 }

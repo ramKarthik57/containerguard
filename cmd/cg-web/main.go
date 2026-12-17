@@ -247,6 +247,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/mitigations", s.handleMitigations)
 	mux.HandleFunc("/api/resources", s.handleResources)
 	mux.HandleFunc("/api/correlations", s.handleCorrelations)
+	mux.HandleFunc("/api/containment", s.handleContainment)
 	mux.HandleFunc("/api/stream", s.handleSSE)
 	mux.HandleFunc("/api/query", s.handleSQLQuery)
 	mux.HandleFunc("/api/action/simulate", s.requireOperatorAuth(s.handleSimulate))
@@ -955,6 +956,7 @@ var allowlistedPresets = map[string]string{
 	"k8s_tenants":  "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
 	"resources":    "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
 	"correlations": "SELECT correlation_id, run_id, classification, confidence, ROUND(heuristic_impact_index, 3) AS impact_idx, source_tenant, source_pod, affected_tenant, affected_pod, shared_node, trigger_kind, trigger_rule_id, evidence_summary, timestamp FROM correlations ORDER BY sequence DESC LIMIT ?",
+	"containment":  "SELECT action_id, run_id, mode, status, target_pod, target_tenant, action, proposed_cpu_max, orig_cpu_max, restored_cpu_max, rollback_reason, timestamp FROM containment_actions ORDER BY sequence DESC LIMIT ?",
 }
 
 var allowlistedK8sPresets = map[string]string{
@@ -965,6 +967,39 @@ var allowlistedK8sPresets = map[string]string{
 	"k8s_tenants":  "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
 	"resources":    "SELECT sample_id, run_id, COALESCE(NULLIF(tenant,''),'-') AS tenant, namespace, pod_name, container_name, ROUND(cpu_cores_consumed, 4) AS cpu_cores, cpu_nr_throttled AS throttled, ROUND(memory_current_bytes/1048576.0, 2) AS mem_mib, ROUND(io_read_bps, 1) AS io_read_bps, ROUND(io_write_bps, 1) AS io_write_bps, cpu_psi_some_avg10 AS cpu_psi10, mem_psi_some_avg10 AS mem_psi10, io_psi_some_avg10 AS io_psi10, timestamp FROM resource_samples ORDER BY sequence DESC LIMIT ?",
 	"correlations": "SELECT correlation_id, run_id, classification, confidence, ROUND(heuristic_impact_index, 3) AS impact_idx, source_tenant, source_pod, source_node, affected_tenant, affected_pod, affected_node, shared_node, trigger_kind, trigger_rule_id, evidence_summary, timestamp FROM correlations ORDER BY sequence DESC LIMIT ?",
+	"containment":  "SELECT action_id, run_id, mode, status, target_pod, target_tenant, action, proposed_cpu_max, orig_cpu_max, restored_cpu_max, rollback_reason, timestamp FROM containment_actions ORDER BY sequence DESC LIMIT ?",
+}
+
+func (s *Server) handleContainment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.db == nil {
+		s.initDB()
+	}
+	if s.db == nil || !s.detectTableExists(s.db, "containment_actions") {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"available": false, "actions": []interface{}{}})
+		return
+	}
+	rows, err := s.db.Query("SELECT raw_json FROM containment_actions ORDER BY sequence DESC LIMIT 50")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	var list []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil && json.Valid([]byte(raw)) {
+			list = append(list, json.RawMessage(raw))
+		}
+	}
+	if list == nil {
+		list = []json.RawMessage{}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"available": true, "count": len(list), "actions": list})
 }
 
 func (s *Server) handleCorrelations(w http.ResponseWriter, r *http.Request) {

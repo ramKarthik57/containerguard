@@ -32,11 +32,11 @@
 
 ## 2. Controlled Multi-Run Live Validation Results
 
-Three separate, non-overlapping experimental runs are preserved under `docs/evidence/gate_g3/runs/`:
-1. **`g3_run_20261217T_baseline`** (bounded `800m` CPU + `10 MiB` fsync burst on `16`-core / NVMe host -> neighbor probe unaffected `10.8 -> 15.6 ms`, `vic_w1_throt=0`): Engine refused false accusation cleanly (`unrelated_or_independent`; `0` idle false positives).
-2. **`g3_run_20261217T_contention`** (`2.75 GB` bounded fsync write burst -> host NVMe absorbed burst at `~550 MB/s` with `vic_w1_io_psi=8,446 µs` and flat latency `12.7 -> 12.1 ms`): Engine honestly kept `unrelated_or_independent` (`s_vic=0.00`).
-3. **`g3_run_20261217T_cpu_contention`** (Initial Gate G3 shared-core CFS run, preserved untouched).
-4. **`g3_run_20261217T_closure`** (Gate G3 closure run with `500m` victim quota, `12s` full recovery window, `WindowFinalized`, and `G3-001`–`G3-005` fixes):
+Three separate, non-overlapping experimental runs (historical G3 baseline runs) are preserved under `docs/evidence/gate_g3/runs/`:
+1. **`g3_run_20261217T_baseline`** *(Historical initial baseline run)*: bounded `800m` CPU + `10 MiB` fsync burst on `16`-core / NVMe host -> neighbor probe unaffected `10.8 -> 15.6 ms`, `vic_w1_throt=0`. Engine refused false accusation cleanly (`unrelated_or_independent`; `0` idle false positives).
+2. **`g3_run_20261217T_contention`** *(Historical I/O burst run)*: `2.75 GB` bounded fsync write burst -> host NVMe absorbed burst at `~550 MB/s` with `vic_w1_io_psi=8,446 µs` and flat latency `12.7 -> 12.1 ms`. Engine honestly kept `unrelated_or_independent` (`s_vic=0.00`).
+3. **`g3_run_20261217T_cpu_contention`** *(Historical initial shared-core CFS run, preserved untouched)*.
+4. **`g3_run_20261217T_closure`** *(Gate G3 closure run with `500m` victim quota, `12s` experimental recovery phase exceeding the `5s` configured correlation recovery window + `1s` late-arrival grace, `WindowFinalized`, and `G3-001`–`G3-005` fixes)*:
    - **Co-located `beta-payments` (`g3-beta-victim-w1`, `worker`):** Probe latency `31.1 ms -> 83.6 ms` (**+168.8%**, max `110 ms`) -> **`31.1 ms`** full recovery; `potential_resource_contention` (`confidence=high`, `index=0.882`, `window_state=finalized`, `recovery_status=observed`, `target_attribution_eligible=true`), **`0`** reverse contention records.
    - **Separate-Node Control (`g3-beta-remote-w2`, `worker2`):** `30.0 ms -> 32.2 ms -> 30.5 ms` (`unrelated_or_independent`, `index=0.26`).
    - **5-Sink Parity & Per-Pair Latency:** `events=1,770`, `alerts=5`, `mitigations=5`, `resource_samples=552`, `correlations=16`, `run_manifest=valid`, per-pair `min=38 µs`, `avg=61.9 µs`, `max=100 µs`.

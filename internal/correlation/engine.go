@@ -632,7 +632,8 @@ func (e *Engine) assessPair(
 	vicOnset := findFirstAnomalyTime(vicSamples, vicRef, w.PreEventStart, w.ObservationEnd, vicDevs, e.cfg)
 
 	vicStartedBeforeSource := vicDeprived && !vicOnset.IsZero() && vicOnset.Before(t0.Add(-1*time.Second))
-	if !vicStartedBeforeSource && vicDeprived && (srcOnset.IsZero() || !vicOnset.Before(srcOnset)) {
+	// G4 prerequisite: Missing or ambiguous source onset CANNOT satisfy verified temporal precedence.
+	if !vicStartedBeforeSource && vicDeprived && !srcOnset.IsZero() && !vicOnset.IsZero() && !vicOnset.Before(srcOnset) {
 		rec.SourcePrecedesAffected = true
 	}
 
