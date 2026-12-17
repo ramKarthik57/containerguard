@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"context"
+
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/policy"
@@ -48,7 +50,7 @@ func TestMultiSinkExporter(t *testing.T) {
 		},
 		Prometheus: policy.PrometheusConfig{
 			Enabled:    true,
-			ListenAddr: ":19115",
+			ListenAddr: "127.0.0.1:19115",
 			Path:       "/metrics",
 		},
 	}
@@ -303,5 +305,24 @@ func TestExportSurfacesWriteErrorsAndCountsFailures(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, "containerguard_persistence_failed_total 3") {
 		t.Errorf("expected Prometheus metrics to expose persistence failure count, got:\n%s", body)
+	}
+}
+
+func TestPrometheusNonLoopbackRejected(t *testing.T) {
+	for _, addr := range []string{":9115", "0.0.0.0:9115", "192.168.1.10:9115"} {
+		exp, err := NewMultiSinkExporter(policy.ExportConfig{
+			Prometheus: policy.PrometheusConfig{
+				Enabled:    true,
+				ListenAddr: addr,
+				Path:       "/metrics",
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("NewMultiSinkExporter failed: %v", err)
+		}
+		if err := exp.StartPrometheusServer(context.Background()); err == nil {
+			t.Errorf("expected StartPrometheusServer to reject non-loopback address %q", addr)
+		}
+		_ = exp.Close()
 	}
 }

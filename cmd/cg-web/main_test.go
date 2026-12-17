@@ -15,35 +15,29 @@ import (
 	"cg-smoke-test/internal/telemetry"
 )
 
-func TestValidateServerConfigRejectsNonLocalAndUnauthenticatedControls(t *testing.T) {
-	// 1. Default loopback read-only is valid without token
-	if err := ValidateServerConfig(Config{
-		BindAddr: "127.0.0.1",
-		Port:     8080,
-	}); err != nil {
-		t.Fatalf("expected loopback read-only config to be valid, got: %v", err)
+func TestValidateServerConfigEnforcesLoopbackOnlyAndAuth(t *testing.T) {
+	// 1. Loopback read-only valid without token
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		if err := ValidateServerConfig(Config{
+			BindAddr: host,
+			Port:     8080,
+		}); err != nil {
+			t.Fatalf("expected loopback %q read-only config to be valid, got: %v", host, err)
+		}
 	}
 
-	// 2. Non-local bind rejected without AllowNonLocal
-	if err := ValidateServerConfig(Config{
-		BindAddr:   "0.0.0.0",
-		Port:       8080,
-		AdminToken: "0123456789abcdef",
-	}); err == nil {
-		t.Errorf("expected non-local bind 0.0.0.0 without AllowNonLocal to be rejected")
+	// 2. Non-local bind MUST be rejected unconditionally in Gate G0 (even with strong token)
+	for _, badHost := range []string{"0.0.0.0", "192.168.1.50", "::", "example.com"} {
+		if err := ValidateServerConfig(Config{
+			BindAddr:   badHost,
+			Port:       8080,
+			AdminToken: "0123456789abcdef0123",
+		}); err == nil {
+			t.Errorf("expected non-local bind %q to be rejected", badHost)
+		}
 	}
 
-	// 3. Non-local bind with AllowNonLocal rejected without strong AdminToken
-	if err := ValidateServerConfig(Config{
-		BindAddr:      "0.0.0.0",
-		Port:          8080,
-		AllowNonLocal: true,
-		AdminToken:    "short",
-	}); err == nil {
-		t.Errorf("expected non-local bind without >=16 char token to be rejected")
-	}
-
-	// 4. EnableControls on loopback rejected without >=16 char AdminToken
+	// 3. EnableControls on loopback rejected without >=16 char AdminToken
 	if err := ValidateServerConfig(Config{
 		BindAddr:       "127.0.0.1",
 		Port:           8080,
@@ -58,11 +52,10 @@ func TestWebReadOnlyRejectsMutationsAndAllowsReads(t *testing.T) {
 	srv := NewServer(Config{
 		BindAddr:       "127.0.0.1",
 		Port:           8080,
-		EnableControls: false, // Read-only default
+		EnableControls: false,
 	})
 	handler := srv.Handler()
 
-	// 1. GET /api/status succeeds with read_only=true
 	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -73,11 +66,10 @@ func TestWebReadOnlyRejectsMutationsAndAllowsReads(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
 		t.Fatalf("failed decoding status JSON: %v", err)
 	}
-	if !st.ReadOnly || st.ControlsEnabled {
-		t.Errorf("expected ReadOnly=true ControlsEnabled=false, got %+v", st)
+	if !st.ReadOnly || st.ControlsEnabled || st.DaemonCtrlState != "disabled" {
+		t.Errorf("expected ReadOnly=true ControlsEnabled=false DaemonCtrlState=disabled, got %+v", st)
 	}
 
-	// 2. All mutating POST endpoints return 403 Forbidden in read-only mode
 	for _, path := range []string{"/api/action/simulate", "/api/action/hot-reload", "/api/action/daemon?action=stop"} {
 		mReq := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"type":"benign"}`))
 		mRec := httptest.NewRecorder()
@@ -88,73 +80,146 @@ func TestWebReadOnlyRejectsMutationsAndAllowsReads(t *testing.T) {
 	}
 }
 
-func TestWebOperatorAuthCSRFAndAllowlist(t *testing.T) {
+func TestWebOperatorAuthCSRFAllowlistAndDisabledDaemonControls(t *testing.T) {
 	const token = "test-operator-secret-token-123456"
 
-	t.Run("loopback_with_controls_enforces_token_csrf_and_allowlist", func(t *testing.T) {
-		srv := NewServer(Config{
-			BindAddr:       "127.0.0.1",
-			Port:           8080,
-			EnableControls: true,
-			AdminToken:     token,
-		})
-		handler := srv.Handler()
-
-		// Missing token -> 401
-		req := httptest.NewRequest(http.MethodPost, "/api/action/hot-reload", nil)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Errorf("expected 401 without token, got %d", rec.Code)
-		}
-
-		// Cross-site CSRF header -> 403
-		csrfReq := httptest.NewRequest(http.MethodPost, "/api/action/hot-reload", nil)
-		csrfReq.Header.Set("X-CG-Token", token)
-		csrfReq.Header.Set("Origin", "https://attacker.example")
-		csrfRec := httptest.NewRecorder()
-		handler.ServeHTTP(csrfRec, csrfReq)
-		if csrfRec.Code != http.StatusForbidden {
-			t.Errorf("expected 403 on cross-origin POST, got %d", csrfRec.Code)
-		}
-
-		// Non-disposable container ID in simulate -> 403
-		simReq := httptest.NewRequest(http.MethodPost, "/api/action/simulate", bytes.NewBufferString(`{"type":"benign","container_id":"cg-test-a"}`))
-		simReq.Header.Set("Authorization", "Bearer "+token)
-		simReq.Header.Set("Origin", "http://127.0.0.1:8080")
-		simRec := httptest.NewRecorder()
-		handler.ServeHTTP(simRec, simReq)
-		if simRec.Code != http.StatusForbidden {
-			t.Errorf("expected 403 when targeting protected baseline container cg-test-a, got %d: %s", simRec.Code, simRec.Body.String())
-		}
+	srv := NewServer(Config{
+		BindAddr:       "127.0.0.1",
+		Port:           8080,
+		EnableControls: true,
+		AdminToken:     token,
 	})
+	handler := srv.Handler()
 
-	t.Run("non_local_requires_auth_for_reads_too", func(t *testing.T) {
-		srv := NewServer(Config{
-			BindAddr:       "0.0.0.0",
-			Port:           8080,
-			AllowNonLocal:  true,
-			EnableControls: false,
-			AdminToken:     token,
-		})
-		handler := srv.Handler()
-
-		unauthReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
-		unauthRec := httptest.NewRecorder()
-		handler.ServeHTTP(unauthRec, unauthReq)
-		if unauthRec.Code != http.StatusUnauthorized {
-			t.Errorf("expected 401 on non-local unauthenticated /api/status, got %d", unauthRec.Code)
+	// 1. Daemon reload/stop endpoints MUST remain disabled (403) even with valid operator token!
+	for _, daemonPath := range []string{"/api/action/hot-reload", "/api/action/daemon?action=stop"} {
+		dReq := httptest.NewRequest(http.MethodPost, daemonPath, nil)
+		dReq.Header.Set("X-CG-Token", token)
+		dReq.Header.Set("Origin", "http://127.0.0.1:8080")
+		dRec := httptest.NewRecorder()
+		handler.ServeHTTP(dRec, dReq)
+		if dRec.Code != http.StatusForbidden {
+			t.Errorf("expected disabled daemon control %s to return 403 even with token, got %d", daemonPath, dRec.Code)
 		}
+	}
 
-		authReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
-		authReq.Header.Set("X-CG-Token", token)
-		authRec := httptest.NewRecorder()
-		handler.ServeHTTP(authRec, authReq)
-		if authRec.Code != http.StatusOK {
-			t.Errorf("expected 200 on non-local authenticated /api/status, got %d", authRec.Code)
-		}
-	})
+	// 2. Missing token on simulate -> 401
+	req := httptest.NewRequest(http.MethodPost, "/api/action/simulate", bytes.NewBufferString(`{"type":"benign"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("expected 401 without token on simulate, got %d", rec.Code)
+	}
+
+	// 3. Cross-site CSRF header on simulate -> 403
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/action/simulate", bytes.NewBufferString(`{"type":"benign"}`))
+	csrfReq.Header.Set("X-CG-Token", token)
+	csrfReq.Header.Set("Origin", "https://attacker.example")
+	csrfRec := httptest.NewRecorder()
+	handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 on cross-origin POST simulate, got %d", csrfRec.Code)
+	}
+
+	// 4. Non-disposable container ID in simulate -> 403
+	simReq := httptest.NewRequest(http.MethodPost, "/api/action/simulate", bytes.NewBufferString(`{"type":"benign","container_id":"cg-test-a"}`))
+	simReq.Header.Set("Authorization", "Bearer "+token)
+	simReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	simRec := httptest.NewRecorder()
+	handler.ServeHTTP(simRec, simReq)
+	if simRec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 when targeting protected baseline container cg-test-a, got %d: %s", simRec.Code, simRec.Body.String())
+	}
 }
+
+func TestWebSimulationCorrelationUsesContainerIDAndTimeWindow(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "evidence.db")
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	windowStart := now.Add(-500 * time.Millisecond)
+
+	// 1. Historical event with SAME container_name ("cg-lab-reused") but DIFFERENT container_id -> MUST BE IGNORED
+	histOtherID := &telemetry.SecurityEvent{
+		SeqNum: 1, KernelTimeNS: 100, CapturedAt: now.Add(-100 * time.Millisecond),
+		CgroupID: 401, ContainerID: "old-container-id-111111", ContainerName: "cg-lab-reused",
+		TGID: 101, StartTimeNS: 100, Comm: "nsenter", Filename: "/usr/bin/nsenter", State: telemetry.AttributionResolved,
+	}
+	_ = store.WriteEvent(histOtherID)
+	_ = store.WriteAlert(&detection.Alert{
+		ID: "ALERT-OLD-NAME", RuleID: "CG-RULE-001", Severity: detection.SeverityCritical,
+		MitigationAction: "kill", Timestamp: now.Add(-100 * time.Millisecond), Event: histOtherID,
+	})
+
+	// 2. Stale event with SAME target container_id ("target-id-999999") but BEFORE windowStart -> MUST BE IGNORED
+	staleSameID := &telemetry.SecurityEvent{
+		SeqNum: 2, KernelTimeNS: 200, CapturedAt: windowStart.Add(-5 * time.Second),
+		CgroupID: 402, ContainerID: "target-id-999999", ContainerName: "cg-lab-reused",
+		TGID: 102, StartTimeNS: 200, Comm: "sh", Filename: "/bin/sh", State: telemetry.AttributionResolved,
+	}
+	_ = store.WriteEvent(staleSameID)
+	_ = store.WriteAlert(&detection.Alert{
+		ID: "ALERT-BEFORE-WINDOW", RuleID: "CG-RULE-003", Severity: detection.SeverityMedium,
+		MitigationAction: "alert", Timestamp: windowStart.Add(-5 * time.Second), Event: staleSameID,
+	})
+
+	// 3. Fresh event matching exact immutable container_id AND inside windowStart (in AUDIT mode)
+	freshMatch := &telemetry.SecurityEvent{
+		SeqNum: 3, KernelTimeNS: 300, CapturedAt: now,
+		CgroupID: 402, ContainerID: "target-id-999999", ContainerName: "cg-lab-reused",
+		TGID: 103, StartTimeNS: 300, Comm: "dropper", Filename: "/tmp/malicious.sh", State: telemetry.AttributionResolved,
+	}
+	_ = store.WriteEvent(freshMatch)
+	_ = store.WriteAlert(&detection.Alert{
+		ID: "ALERT-FRESH", RuleID: "CG-RULE-002", Severity: detection.SeverityHigh,
+		MitigationAction: "kill", Timestamp: now, Event: freshMatch,
+	})
+	_ = store.WriteMitigation(&mitigation.Record{
+		ID: "MIT-FRESH", AlertID: "ALERT-FRESH", RuleID: "CG-RULE-002", ActionTaken: mitigation.ActionKill,
+		Mode: "audit", ContainerID: "target-id-999999", ContainerName: "cg-lab-reused", TGID: 103,
+		Success: true, Message: "Audit logged", Timestamp: now,
+	})
+	_ = store.Close()
+
+	srv := NewServer(Config{BindAddr: "127.0.0.1", Port: 8080, DBPath: dbPath})
+	srv.initDB()
+	defer srv.db.Close()
+
+	obsAlerts, obsMitigs := srv.queryObservedForContainerID("target-id-999999", windowStart)
+	if len(obsAlerts) != 1 || obsAlerts[0].ID != "ALERT-FRESH" {
+		t.Fatalf("expected strictly 1 alert ALERT-FRESH matched by ID+window, got %+v", obsAlerts)
+	}
+	if len(obsMitigs) != 1 || obsMitigs[0].ID != "MIT-FRESH" {
+		t.Fatalf("expected strictly 1 mitigation MIT-FRESH, got %+v", obsMitigs)
+	}
+
+	// Verify audit alert sets ActivityDetected=true + RecommendedActions, while ContainmentSucceeded=false
+	var resp AuditRespCheck
+	var simResp SimulationResponse
+	summarizeObservedSimulation(&simResp, obsAlerts, obsMitigs)
+	_ = resp
+	if !simResp.ActivityDetected || len(simResp.RecommendedActions) != 1 {
+		t.Fatalf("expected ActivityDetected=true and 1 audit recommendation, got %+v", simResp)
+	}
+	if len(simResp.ExecutedMitigations) != 0 || simResp.ContainmentSucceeded {
+		t.Fatalf("audit-only alert MUST NOT report ExecutedMitigations or ContainmentSucceeded=true; got %+v", simResp)
+	}
+
+	// Verify enforce + success=true DOES set ContainmentSucceeded=true
+	var enfResp SimulationResponse
+	summarizeObservedSimulation(&enfResp, obsAlerts, []ObservedMitigation{{
+		ID: "MIT-ENF", AlertID: "ALERT-FRESH", RuleID: "CG-RULE-002", ActionTaken: "kill", Mode: "enforce", Success: true,
+	}})
+	if len(enfResp.ExecutedMitigations) != 1 || !enfResp.ContainmentSucceeded {
+		t.Fatalf("expected enforce kill with success=true to set ContainmentSucceeded=true, got %+v", enfResp)
+	}
+}
+
+type AuditRespCheck struct{}
 
 func TestWebAllowlistedBoundedQuery(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -197,7 +262,6 @@ func TestWebAllowlistedBoundedQuery(t *testing.T) {
 	defer srv.db.Close()
 	handler := srv.Handler()
 
-	// 1. Raw SQL rejected -> 403
 	rawReq := httptest.NewRequest(http.MethodGet, "/api/query?q=SELECT+1", nil)
 	rawRec := httptest.NewRecorder()
 	handler.ServeHTTP(rawRec, rawReq)
@@ -205,7 +269,6 @@ func TestWebAllowlistedBoundedQuery(t *testing.T) {
 		t.Errorf("expected 403 for raw ?q= SQL, got %d", rawRec.Code)
 	}
 
-	// 2. Out-of-bounds limit rejected -> 400
 	limReq := httptest.NewRequest(http.MethodGet, "/api/query?preset=alerts&limit=500", nil)
 	limRec := httptest.NewRecorder()
 	handler.ServeHTTP(limRec, limReq)
@@ -213,7 +276,6 @@ func TestWebAllowlistedBoundedQuery(t *testing.T) {
 		t.Errorf("expected 400 for limit=500, got %d", limRec.Code)
 	}
 
-	// 3. Valid allowlisted presets succeed
 	for _, preset := range []string{"alerts", "mitigations", "events", "summary"} {
 		pReq := httptest.NewRequest(http.MethodGet, "/api/query?preset="+preset+"&limit=5", nil)
 		pRec := httptest.NewRecorder()

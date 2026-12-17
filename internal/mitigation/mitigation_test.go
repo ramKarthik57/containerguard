@@ -61,6 +61,61 @@ func stringsTrimLeadingSlash(p string) string {
 	return p
 }
 
+func TestMitigationActiveContainmentDisabledInCurrentStage(t *testing.T) {
+	cgRel := "/system.slice/docker-cont-g0.scope"
+	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 42, 99999, "bad_tool", 100, cgRel)
+
+	// Default NewEngine MUST disable active containment even if Mode="enforce" and target is allowlisted!
+	engine := NewEngine(policy.MitigationConfig{
+		Enabled:                   true,
+		Mode:                      "enforce",
+		DefaultAction:             "kill",
+		AllowCgroupKillEscalation: true,
+		AllowedTargets:            []string{"g0-lab"},
+	})
+	if engine.ActiveContainmentEnabled() {
+		t.Fatalf("NewEngine must disable active containment by default for Gate G0 audit-only stage")
+	}
+	engine.SetProcRoot(procRoot)
+	engine.SetCgroupRoot(cgRoot)
+	engine.SetBootOffsetNS(0)
+
+	acted := false
+	engine.SetKillFunc(func(pid int, sig syscall.Signal) error { acted = true; return nil })
+	engine.SetPidfdFuncs(
+		func(pid int) (int, error) { acted = true; return 1, nil },
+		func(pidfd int, sig syscall.Signal) error { acted = true; return nil },
+		func(fd int) error { return nil },
+	)
+	engine.SetFreezeFunc(func(cgroupPath string) error { acted = true; return nil })
+	engine.SetCgroupKillFunc(func(cgroupPath string) error { acted = true; return nil })
+
+	for _, action := range []string{"kill", "freeze", "quarantine"} {
+		rec := engine.Execute(&detection.Alert{
+			ID:               "ALERT-STAGE-" + action,
+			RuleID:           "CG-RULE-001",
+			MitigationAction: action,
+			Event: &telemetry.SecurityEvent{
+				State:         telemetry.AttributionResolved,
+				SeqNum:        50,
+				TGID:          99999,
+				StartTimeNS:   1_000_000_000,
+				CgroupID:      cgInode,
+				CgroupPath:    cgRel,
+				ContainerID:   "cont-g0",
+				ContainerName: "g0-lab",
+				Comm:          "bad_tool",
+			},
+		})
+		if acted {
+			t.Fatalf("action %s executed active containment despite Gate G0 audit-only stage lock!", action)
+		}
+		if rec == nil || rec.Mode != "audit" || !rec.Success {
+			t.Fatalf("expected safe audit record for action=%s, got %+v", action, rec)
+		}
+	}
+}
+
 func TestMitigationAuditMode(t *testing.T) {
 	cfg := policy.MitigationConfig{
 		Enabled:        true,
@@ -70,6 +125,7 @@ func TestMitigationAuditMode(t *testing.T) {
 		AllowedTargets: []string{"bad-container"},
 	}
 	engine := NewEngine(cfg)
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 
 	killed := false
 	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {
@@ -126,6 +182,7 @@ func TestMitigationFailClosedNonEnforceModes(t *testing.T) {
 			DefaultAction:  "kill",
 			AllowedTargets: []string{"ns-container"},
 		})
+		engine.SetActiveContainmentEnabledForG4Verification(true)
 		signaled := false
 		engine.SetPidfdFuncs(
 			func(pid int) (int, error) { signaled = true; return 1, nil },
@@ -169,11 +226,11 @@ func TestMitigationPIDNamespaceTranslation(t *testing.T) {
 		AllowedTargets: []string{"ns-container"},
 	}
 	engine := NewEngine(cfg)
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 	engine.SetProcRoot(procRoot)
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(0)
 
-	// Verify verified pidfd handle kills translated local PID 42 without ever calling numerical kill(2)
 	var numericalKilled bool
 	var openedPID int
 	var signaledFD int
@@ -233,21 +290,20 @@ func TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill(t *testing.T)
 		Enabled:                   true,
 		Mode:                      "enforce",
 		DefaultAction:             "kill",
-		AllowCgroupKillEscalation: false,
+		AllowCgroupKillEscalation: true,
 		AllowedTargets:            []string{"ns-container"},
 	})
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 	engine.SetProcRoot(procRoot)
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(0)
 
-	numericalKilled := false
-	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {
-		numericalKilled = true
-		return nil
-	})
+	acted := false
+	engine.SetKillFunc(func(pid int, sig syscall.Signal) error { acted = true; return nil })
+	engine.SetCgroupKillFunc(func(cgroupPath string) error { acted = true; return nil })
 	engine.SetPidfdFuncs(
 		func(pid int) (int, error) { return -1, syscall.ENOSYS },
-		func(pidfd int, sig syscall.Signal) error { return nil },
+		func(pidfd int, sig syscall.Signal) error { acted = true; return nil },
 		func(fd int) error { return nil },
 	)
 
@@ -267,8 +323,8 @@ func TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill(t *testing.T)
 			Comm:          "bad_tool",
 		},
 	})
-	if numericalKilled {
-		t.Fatalf("numerical kill(2) MUST NOT run on ENOSYS; PID reuse cannot be prevented without pidfd")
+	if acted {
+		t.Fatalf("ENOSYS must fail closed without numerical kill or alternative cgroup.kill!")
 	}
 	if rec.Success {
 		t.Fatalf("expected ENOSYS without pidfd to fail closed, got Success=true: %s", rec.Message)
@@ -277,8 +333,6 @@ func TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill(t *testing.T)
 
 func TestMitigationBoottimeOffsetPreventsCollision(t *testing.T) {
 	cgRel := "/system.slice/docker-cont-sleep.scope"
-	// Process A started at boottime 510s (51000 ticks) when bootOffset=500s -> monotonic start is 10s!
-	// Target Process B had eBPF monotonic start_time=510s (510_000_000_000 ns).
 	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 45, 5050, "worker", 51000, cgRel)
 
 	engine := NewEngine(policy.MitigationConfig{
@@ -287,6 +341,7 @@ func TestMitigationBoottimeOffsetPreventsCollision(t *testing.T) {
 		DefaultAction:  "kill",
 		AllowedTargets: []string{"sleep-lab"},
 	})
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 	engine.SetProcRoot(procRoot)
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(500 * 1_000_000_000)
@@ -306,7 +361,7 @@ func TestMitigationBoottimeOffsetPreventsCollision(t *testing.T) {
 			State:         telemetry.AttributionResolved,
 			SeqNum:        109,
 			TGID:          5050,
-			StartTimeNS:   510 * 1_000_000_000, // matches raw boottime ticks ONLY if offset weren't subtracted!
+			StartTimeNS:   510 * 1_000_000_000,
 			CgroupID:      cgInode,
 			CgroupPath:    cgRel,
 			ContainerID:   "cont-sleep",
@@ -324,17 +379,21 @@ func TestMitigationPidfdUsedAndTOCTOUCaught(t *testing.T) {
 	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 77, 8888, "dropper", 200, cgRel)
 
 	engine := NewEngine(policy.MitigationConfig{
-		Enabled:        true,
-		Mode:           "enforce",
-		DefaultAction:  "kill",
-		AllowedTargets: []string{"disposable-lab"},
+		Enabled:                   true,
+		Mode:                      "enforce",
+		DefaultAction:             "kill",
+		AllowCgroupKillEscalation: true,
+		AllowedTargets:            []string{"disposable-lab"},
 	})
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 	engine.SetProcRoot(procRoot)
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(0)
 
 	pidfdSignaled := false
 	closedFd := false
+	cgKilled := false
+	engine.SetCgroupKillFunc(func(cgroupPath string) error { cgKilled = true; return nil })
 	engine.SetPidfdFuncs(
 		func(pid int) (int, error) {
 			if pid != 77 {
@@ -372,9 +431,10 @@ func TestMitigationPidfdUsedAndTOCTOUCaught(t *testing.T) {
 		t.Fatalf("expected pidfd kill & close to succeed, got rec=%+v signaled=%v closed=%v", rec, pidfdSignaled, closedFd)
 	}
 
-	// Now simulate TOCTOU PID recycling happening right as pidfd_open runs: starttime changes!
+	// Simulate TOCTOU PID recycling right as pidfd_open runs: neither pidfdSignal NOR cgroupKill may execute!
 	pidfdSignaled = false
 	closedFd = false
+	cgKilled = false
 	engine.SetPidfdFuncs(
 		func(pid int) (int, error) {
 			statPath := filepath.Join(procRoot, "77", "stat")
@@ -392,8 +452,8 @@ func TestMitigationPidfdUsedAndTOCTOUCaught(t *testing.T) {
 	)
 	ev.SeqNum = 111
 	rec2 := engine.Execute(&detection.Alert{ID: "A111", RuleID: "CG-RULE-002", MitigationAction: "kill", Event: ev})
-	if rec2.Success || pidfdSignaled || !closedFd {
-		t.Fatalf("expected TOCTOU reuse to be caught before signaling, got rec2=%+v signaled=%v closed=%v", rec2, pidfdSignaled, closedFd)
+	if rec2.Success || pidfdSignaled || cgKilled || !closedFd {
+		t.Fatalf("expected TOCTOU reuse to fail closed without cgroup.kill; rec2=%+v signaled=%v cgKilled=%v closed=%v", rec2, pidfdSignaled, cgKilled, closedFd)
 	}
 }
 
@@ -401,13 +461,15 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 	cgRel := "/system.slice/docker-cont-victim.scope"
 
 	t.Run("start_time_mismatch_pid_reuse", func(t *testing.T) {
-		procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 50, 7000, "exploit", 900, cgRel) // 900 ticks = 9.0s != 1.0s
+		procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 50, 7000, "exploit", 900, cgRel)
 		engine := NewEngine(policy.MitigationConfig{
-			Enabled:        true,
-			Mode:           "enforce",
-			DefaultAction:  "kill",
-			AllowedTargets: []string{"disposable"},
+			Enabled:                   true,
+			Mode:                      "enforce",
+			DefaultAction:             "kill",
+			AllowCgroupKillEscalation: true,
+			AllowedTargets:            []string{"disposable"},
 		})
+		engine.SetActiveContainmentEnabledForG4Verification(true)
 		engine.SetProcRoot(procRoot)
 		engine.SetCgroupRoot(cgRoot)
 		engine.SetBootOffsetNS(0)
@@ -429,7 +491,7 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 				State:         telemetry.AttributionResolved,
 				SeqNum:        201,
 				TGID:          7000,
-				StartTimeNS:   1_000_000_000, // expected 1.0s
+				StartTimeNS:   1_000_000_000,
 				CgroupID:      cgInode,
 				CgroupPath:    cgRel,
 				ContainerID:   "cont-victim",
@@ -438,23 +500,26 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 			},
 		})
 		if signaled || rec.Success {
-			t.Fatalf("PID reuse (start time mismatch) MUST fail closed, got rec=%+v signaled=%v", rec, signaled)
+			t.Fatalf("PID reuse (start time mismatch) MUST fail closed without cgroup fallback, got rec=%+v signaled=%v", rec, signaled)
 		}
 	})
 
 	t.Run("comm_mismatch_collision", func(t *testing.T) {
 		procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 51, 7001, "postgres", 100, cgRel)
 		engine := NewEngine(policy.MitigationConfig{
-			Enabled:        true,
-			Mode:           "enforce",
-			DefaultAction:  "kill",
-			AllowedTargets: []string{"disposable"},
+			Enabled:                   true,
+			Mode:                      "enforce",
+			DefaultAction:             "kill",
+			AllowCgroupKillEscalation: true,
+			AllowedTargets:            []string{"disposable"},
 		})
+		engine.SetActiveContainmentEnabledForG4Verification(true)
 		engine.SetProcRoot(procRoot)
 		engine.SetCgroupRoot(cgRoot)
 		engine.SetBootOffsetNS(0)
 
 		signaled := false
+		engine.SetCgroupKillFunc(func(cgroupPath string) error { signaled = true; return nil })
 		engine.SetPidfdFuncs(
 			func(pid int) (int, error) { signaled = true; return 9, nil },
 			func(pidfd int, sig syscall.Signal) error { signaled = true; return nil },
@@ -478,19 +543,20 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 			},
 		})
 		if signaled || rec.Success {
-			t.Fatalf("comm mismatch MUST fail closed, got rec=%+v signaled=%v", rec, signaled)
+			t.Fatalf("comm mismatch MUST fail closed without cgroup fallback, got rec=%+v signaled=%v", rec, signaled)
 		}
 	})
 
-	t.Run("exited_process_does_not_auto_escalate_to_cgroup_kill", func(t *testing.T) {
-		procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 0, 7002, "", 0, cgRel) // empty proc -> exited
+	t.Run("exited_process_never_triggers_alternative_cgroup_kill", func(t *testing.T) {
+		procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 0, 7002, "", 0, cgRel)
 		engine := NewEngine(policy.MitigationConfig{
 			Enabled:                   true,
 			Mode:                      "enforce",
 			DefaultAction:             "kill",
-			AllowCgroupKillEscalation: false,
+			AllowCgroupKillEscalation: true, // even if true, failed process verification MUST NOT trigger alternative destructive action!
 			AllowedTargets:            []string{"disposable"},
 		})
+		engine.SetActiveContainmentEnabledForG4Verification(true)
 		engine.SetProcRoot(procRoot)
 		engine.SetCgroupRoot(cgRoot)
 
@@ -514,7 +580,7 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 			},
 		})
 		if cgKilled || rec.Success {
-			t.Fatalf("exited process must NOT trigger automatic cgroup.kill, got rec=%+v cgKilled=%v", rec, cgKilled)
+			t.Fatalf("exited/unverified process must NEVER trigger alternative whole-cgroup kill, got rec=%+v cgKilled=%v", rec, cgKilled)
 		}
 	})
 
@@ -527,10 +593,10 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 			AllowCgroupKillEscalation: true,
 			AllowedTargets:            []string{"disposable"},
 		})
+		engine.SetActiveContainmentEnabledForG4Verification(true)
 		engine.SetProcRoot(procRoot)
 		engine.SetCgroupRoot(cgRoot)
 		engine.SetBootOffsetNS(0)
-		// Expected event inode is cgInode + 9999 (simulating cgroup directory replaced after event capture)
 		froze := false
 		cgKilled := false
 		engine.SetFreezeFunc(func(cgroupPath string) error { froze = true; return nil })
@@ -555,54 +621,6 @@ func TestMitigationPIDCollisionReuseAndCgroupReplacementRejected(t *testing.T) {
 	})
 }
 
-func TestMitigationCgroupKillEscalationWithExplicitOptInAndVerifiedInode(t *testing.T) {
-	cgRel := "/system.slice/docker-cont-escalate.scope"
-	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 0, 88888, "", 0, cgRel)
-
-	cfg := policy.MitigationConfig{
-		Enabled:                   true,
-		Mode:                      "enforce",
-		DefaultAction:             "kill",
-		AllowCgroupKillEscalation: true,
-		AllowedTargets:            []string{"escalate-container"},
-	}
-	engine := NewEngine(cfg)
-	engine.SetProcRoot(procRoot)
-	engine.SetCgroupRoot(cgRoot)
-
-	cgroupKilledPath := ""
-	engine.SetCgroupKillFunc(func(cgroupPath string) error {
-		cgroupKilledPath = cgroupPath
-		return nil
-	})
-
-	ev := &telemetry.SecurityEvent{
-		State:         telemetry.AttributionResolved,
-		SeqNum:        106,
-		TGID:          88888,
-		StartTimeNS:   1_000_000_000,
-		CgroupID:      cgInode,
-		CgroupPath:    cgRel,
-		ContainerID:   "cont-escalate",
-		ContainerName: "escalate-container",
-	}
-
-	alert := &detection.Alert{
-		ID:               "ALERT-106-CG-RULE-001",
-		RuleID:           "CG-RULE-001",
-		MitigationAction: "kill",
-		Event:            ev,
-	}
-
-	rec := engine.Execute(alert)
-	if !rec.Success {
-		t.Fatalf("expected explicitly opted-in escalation with verified inode to succeed, got: %s", rec.Message)
-	}
-	if cgroupKilledPath == "" {
-		t.Errorf("expected cgroupKillFn to be called")
-	}
-}
-
 func TestMitigationDenyUnresolvedStaleAndNonAllowlisted(t *testing.T) {
 	cgRel := "/system.slice/docker-cont-prod.scope"
 	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 60, 7777, "nsenter", 100, cgRel)
@@ -614,6 +632,7 @@ func TestMitigationDenyUnresolvedStaleAndNonAllowlisted(t *testing.T) {
 		AllowCgroupKillEscalation: true,
 		AllowedTargets:            []string{"cg-lab-only"},
 	})
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 	engine.SetProcRoot(procRoot)
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(0)
@@ -628,7 +647,6 @@ func TestMitigationDenyUnresolvedStaleAndNonAllowlisted(t *testing.T) {
 	engine.SetCgroupKillFunc(func(cgroupPath string) error { acted = true; return nil })
 	engine.SetFreezeFunc(func(cgroupPath string) error { acted = true; return nil })
 
-	// 1. Non-allowlisted baseline/production workload (e.g. cg-test-a)
 	recNonAllow := engine.Execute(&detection.Alert{
 		ID:               "A-NONALLOW",
 		RuleID:           "CG-RULE-001",
@@ -649,7 +667,6 @@ func TestMitigationDenyUnresolvedStaleAndNonAllowlisted(t *testing.T) {
 		t.Fatalf("non-allowlisted container cg-test-a MUST NOT be mitigated; rec=%+v acted=%v", recNonAllow, acted)
 	}
 
-	// 2. Unresolved / Pending / Stale attribution states even on allowlisted name
 	for _, badState := range []telemetry.AttributionState{
 		telemetry.AttributionPending,
 		telemetry.AttributionUnresolved,
@@ -686,6 +703,7 @@ func TestMitigationHostGuardrail(t *testing.T) {
 		AllowedTargets: []string{"HOST"},
 	}
 	engine := NewEngine(cfg)
+	engine.SetActiveContainmentEnabledForG4Verification(true)
 
 	killed := false
 	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {

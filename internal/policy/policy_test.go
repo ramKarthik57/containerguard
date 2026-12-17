@@ -35,6 +35,9 @@ func TestShippedConfigIsAuditOnlyAndValid(t *testing.T) {
 	if cfg.Mitigation.Mode != "audit" {
 		t.Fatalf("shipped config mitigation.mode must default to 'audit', got %q", cfg.Mitigation.Mode)
 	}
+	if cfg.Export.Prometheus.ListenAddr != "127.0.0.1:9115" {
+		t.Fatalf("shipped config prometheus.listen_addr must default to loopback 127.0.0.1:9115, got %q", cfg.Export.Prometheus.ListenAddr)
+	}
 	if cfg.Mitigation.AllowCgroupKillEscalation {
 		t.Fatalf("shipped config allow_cgroup_kill_escalation must default to false")
 	}
@@ -68,7 +71,7 @@ export:
     mitigations_log: "test_mitigations.jsonl"
   prometheus:
     enabled: true
-    listen_addr: ":9999"
+    listen_addr: "127.0.0.1:9999"
     path: "/metrics"
 rules:
   - id: "CG-RULE-001"
@@ -146,6 +149,14 @@ func TestPolicyValidateStrictEnumsAndAllowlist(t *testing.T) {
 		}},
 		{"enabled_rule_no_conditions", func(c *Config) {
 			c.Rules = []RuleDefinition{{ID: "R1", Severity: "HIGH", Enabled: true}}
+		}},
+		{"prometheus_wildcard_bind", func(c *Config) {
+			c.Export.Prometheus.Enabled = true
+			c.Export.Prometheus.ListenAddr = ":9115"
+		}},
+		{"prometheus_non_local_bind", func(c *Config) {
+			c.Export.Prometheus.Enabled = true
+			c.Export.Prometheus.ListenAddr = "0.0.0.0:9115"
 		}},
 	}
 

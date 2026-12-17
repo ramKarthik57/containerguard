@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -125,7 +126,7 @@ func DefaultConfig() *Config {
 			},
 			Prometheus: PrometheusConfig{
 				Enabled:    true,
-				ListenAddr: ":9115",
+				ListenAddr: "127.0.0.1:9115",
 				Path:       "/metrics",
 			},
 			Webhook: WebhookConfig{
@@ -195,6 +196,29 @@ func ValidateAction(action string) error {
 	}
 }
 
+// ValidateLoopbackListenAddr ensures a listen address explicitly binds loopback only.
+func ValidateLoopbackListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid listen_addr %q (expected loopback host:port): %w", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("listen_addr %q missing port", addr)
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return fmt.Errorf("listen_addr %q must explicitly bind loopback (e.g. 127.0.0.1:%s), not all interfaces", addr, port)
+	}
+	if h == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen_addr %q is non-loopback; only loopback addresses are permitted", addr)
+	}
+	return nil
+}
+
 // Validate checks for structural and semantic validity.
 func Validate(cfg *Config) error {
 	if cfg == nil {
@@ -221,6 +245,12 @@ func Validate(cfg *Config) error {
 	}
 	if cfg.Mitigation.Cooldown < 0 {
 		return fmt.Errorf("mitigation.cooldown cannot be negative")
+	}
+
+	if cfg.Export.Prometheus.Enabled && cfg.Export.Prometheus.ListenAddr != "" {
+		if err := ValidateLoopbackListenAddr(cfg.Export.Prometheus.ListenAddr); err != nil {
+			return fmt.Errorf("export.prometheus.listen_addr: %w", err)
+		}
 	}
 
 	if cfg.Mitigation.Mode == "enforce" && cfg.Mitigation.Enabled {

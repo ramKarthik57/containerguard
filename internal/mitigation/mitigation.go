@@ -49,33 +49,35 @@ type Record struct {
 
 // Engine executes runtime containment actions against detected intrusions.
 type Engine struct {
-	mu            sync.Mutex
-	cfg           policy.MitigationConfig
-	cgroupV2Root  string
-	procRoot      string
-	bootOffsetNS  int64
-	cooldowns     map[string]time.Time
-	killFunc      func(pid int, sig syscall.Signal) error
-	openPidfdFn   func(pid int) (int, error)
-	pidfdSignalFn func(pidfd int, sig syscall.Signal) error
-	closeFdFn     func(fd int) error
-	freezeFunc    func(cgroupPath string) error
-	cgroupKillFn  func(cgroupPath string) error
-	cgroupInodeFn func(cgroupPath string) (uint64, error)
-	onMitigation  []func(record *Record)
+	mu                       sync.Mutex
+	cfg                      policy.MitigationConfig
+	activeContainmentEnabled bool // Disabled by default for Gate G0 audit-only stage; re-enabled via Gate G4 verification.
+	cgroupV2Root             string
+	procRoot                 string
+	bootOffsetNS             int64
+	cooldowns                map[string]time.Time
+	killFunc                 func(pid int, sig syscall.Signal) error
+	openPidfdFn              func(pid int) (int, error)
+	pidfdSignalFn            func(pidfd int, sig syscall.Signal) error
+	closeFdFn                func(fd int) error
+	freezeFunc               func(cgroupPath string) error
+	cgroupKillFn             func(cgroupPath string) error
+	cgroupInodeFn            func(cgroupPath string) (uint64, error)
+	onMitigation             []func(record *Record)
 }
 
-// NewEngine initializes the mitigation engine.
+// NewEngine initializes the mitigation engine with active containment disabled for Gate G0 safety.
 func NewEngine(cfg policy.MitigationConfig) *Engine {
 	if cfg.Mode == "" {
 		cfg.Mode = "audit"
 	}
 	e := &Engine{
-		cfg:          cfg,
-		cgroupV2Root: "/sys/fs/cgroup",
-		procRoot:     "/proc",
-		bootOffsetNS: computeBootOffsetNS(),
-		cooldowns:    make(map[string]time.Time),
+		cfg:                      cfg,
+		activeContainmentEnabled: false,
+		cgroupV2Root:             "/sys/fs/cgroup",
+		procRoot:                 "/proc",
+		bootOffsetNS:             computeBootOffsetNS(),
+		cooldowns:                make(map[string]time.Time),
 	}
 	e.killFunc = syscall.Kill
 	e.openPidfdFn = func(pid int) (int, error) {
@@ -112,6 +114,21 @@ func defaultCgroupInode(path string) (uint64, error) {
 		return 0, fmt.Errorf("failed to stat inode for %s", path)
 	}
 	return stat.Ino, nil
+}
+
+// ActiveContainmentEnabled reports whether active containment is unlocked for this engine instance.
+func (e *Engine) ActiveContainmentEnabled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.activeContainmentEnabled
+}
+
+// SetActiveContainmentEnabledForG4Verification unlocks or locks the preserved Gate G4 enforcement paths
+// for controlled unit verification. Production daemon paths leave this disabled during Gate G0.
+func (e *Engine) SetActiveContainmentEnabledForG4Verification(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.activeContainmentEnabled = enabled
 }
 
 // Mode returns the current mitigation mode safely.
@@ -442,7 +459,14 @@ func (e *Engine) Execute(alert *detection.Alert) *Record {
 		return record
 	}
 
-	// Guardrail 2: Audit-only default — refuse active kill/freeze unless strictly in "enforce" mode and enabled
+	// Guardrail 2: Audit-only default & Gate G0 development stage lock — active kill/freeze/quarantine/cgroup.kill remain disabled.
+	if !e.activeContainmentEnabled {
+		record.Mode = "audit"
+		record.Success = true
+		record.Message = fmt.Sprintf("Audit logged (recommended_action: %s; active containment disabled for Gate G0 audit-only stage)", action)
+		e.dispatch(record)
+		return record
+	}
 	if !e.cfg.Enabled || e.cfg.Mode != "enforce" || action == ActionAlert {
 		record.Success = true
 		record.Message = fmt.Sprintf("Audit logged (action: %s, mode: %s)", action, e.cfg.Mode)
@@ -508,18 +532,9 @@ func (e *Engine) Execute(alert *detection.Alert) *Record {
 		if err == nil {
 			record.Success = true
 			record.Message = fmt.Sprintf("Verified process TGID %d (local PID %d, cgroup %d) terminated with SIGKILL", ev.TGID, record.LocalPID, ev.CgroupID)
-		} else if e.cfg.AllowCgroupKillEscalation {
-			cgPath, cgResolveErr := e.resolveVerifiedCgroupPath(ev)
-			if cgResolveErr != nil {
-				record.Message = fmt.Sprintf("Process kill failed (%v); cgroup.kill refused: %v", err, cgResolveErr)
-			} else if cgErr := e.cgroupKillFn(cgPath); cgErr != nil {
-				record.Message = fmt.Sprintf("Process kill failed (%v); cgroup.kill error: %v", err, cgErr)
-			} else {
-				record.Success = true
-				record.Message = fmt.Sprintf("Process kill failed (%v); explicitly opted-in cgroup.kill succeeded for verified cgroup %s (inode %d)", err, cgPath, ev.CgroupID)
-			}
 		} else {
-			record.Message = fmt.Sprintf("Fail-closed: target process TGID %d verification/kill failed (%v); automatic cgroup.kill escalation is disabled", ev.TGID, err)
+			// Fail closed: failed process identity verification or pidfd failure must NEVER cause an alternative destructive action (such as whole-cgroup kill).
+			record.Message = fmt.Sprintf("Fail-closed: target process TGID %d verification/kill failed (%v); no alternative destructive action executed", ev.TGID, err)
 		}
 
 	case ActionFreeze, ActionQuarantine:

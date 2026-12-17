@@ -150,10 +150,14 @@ func (e *MultiSinkExporter) recordPersistenceOutcome(sinkErrs []error, sinksConf
 	return nil
 }
 
-// StartPrometheusServer starts the Prometheus HTTP metrics exporter.
+// StartPrometheusServer starts the Prometheus HTTP metrics exporter on a validated loopback address.
 func (e *MultiSinkExporter) StartPrometheusServer(ctx context.Context) error {
 	if !e.cfg.Prometheus.Enabled || e.cfg.Prometheus.ListenAddr == "" {
 		return nil
+	}
+
+	if err := policy.ValidateLoopbackListenAddr(e.cfg.Prometheus.ListenAddr); err != nil {
+		return fmt.Errorf("prometheus server refused non-loopback address: %w", err)
 	}
 
 	mux := http.NewServeMux()
@@ -165,8 +169,9 @@ func (e *MultiSinkExporter) StartPrometheusServer(ctx context.Context) error {
 	mux.HandleFunc(path, e.handlePrometheusMetrics)
 
 	server := &http.Server{
-		Addr:    e.cfg.Prometheus.ListenAddr,
-		Handler: mux,
+		Addr:              e.cfg.Prometheus.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 	e.promServer = server
 

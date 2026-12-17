@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -36,7 +35,6 @@ const (
 type Config struct {
 	BindAddr       string
 	Port           int
-	AllowNonLocal  bool
 	EnableControls bool
 	AdminToken     string
 	MetricsURL     string
@@ -48,7 +46,6 @@ type Config struct {
 type Server struct {
 	cfg        Config
 	mu         sync.RWMutex
-	daemonPID  int
 	db         *sql.DB
 	clients    map[chan []byte]bool
 	clientMu   sync.Mutex
@@ -59,7 +56,6 @@ type Server struct {
 
 type StatusResponse struct {
 	DaemonRunning   bool               `json:"daemon_running"`
-	DaemonPID       int                `json:"daemon_pid"`
 	KernelVersion   string             `json:"kernel_version"`
 	Metrics         map[string]float64 `json:"metrics"`
 	InvariantValid  bool               `json:"invariant_valid"`
@@ -67,6 +63,7 @@ type StatusResponse struct {
 	Containers      []ContainerInfo    `json:"containers"`
 	ReadOnly        bool               `json:"read_only"`
 	ControlsEnabled bool               `json:"controls_enabled"`
+	DaemonCtrlState string             `json:"daemon_controls"`
 	BindAddr        string             `json:"bind_addr"`
 	LastUpdated     string             `json:"last_updated"`
 }
@@ -86,27 +83,34 @@ type SimulationRequest struct {
 }
 
 type ObservedAlert struct {
-	ID       string `json:"id"`
-	RuleID   string `json:"rule_id"`
-	Severity string `json:"severity"`
-	Action   string `json:"action"`
+	ID        string `json:"id"`
+	RuleID    string `json:"rule_id"`
+	Severity  string `json:"severity"`
+	Action    string `json:"action"`
+	Timestamp string `json:"timestamp"`
 }
 
 type ObservedMitigation struct {
 	ID          string `json:"id"`
+	AlertID     string `json:"alert_id"`
 	RuleID      string `json:"rule_id"`
 	ActionTaken string `json:"action_taken"`
 	Mode        string `json:"mode"`
 	Success     bool   `json:"success"`
 	Message     string `json:"message"`
+	Timestamp   string `json:"timestamp"`
 }
 
 type SimulationResponse struct {
 	Success               bool                 `json:"success"`
-	Intercepted           bool                 `json:"intercepted"`
+	TargetName            string               `json:"target_name"`
+	TargetContainerID     string               `json:"target_container_id"`
+	WindowStartUTC        string               `json:"window_start_utc"`
+	ActivityDetected      bool                 `json:"activity_detected"`
+	RecommendedActions    []string             `json:"recommended_actions"`
+	ExecutedMitigations   []ObservedMitigation `json:"executed_mitigations"`
+	ContainmentSucceeded  bool                 `json:"containment_succeeded"`
 	RuleTriggered         string               `json:"rule_triggered"`
-	ActionTaken           string               `json:"action_taken"`
-	Target                string               `json:"target"`
 	ContainerRunningAfter bool                 `json:"container_running_after"`
 	ObservedAlerts        []ObservedAlert      `json:"observed_alerts"`
 	ObservedMitigations   []ObservedMitigation `json:"observed_mitigations"`
@@ -125,7 +129,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ValidateServerConfig enforces loopback-only default and fail-closed binding checks.
+// ValidateServerConfig enforces loopback-only binding and token protection when controls are enabled.
 func ValidateServerConfig(cfg Config) error {
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return fmt.Errorf("invalid listen port %d", cfg.Port)
@@ -134,25 +138,20 @@ func ValidateServerConfig(cfg Config) error {
 		return fmt.Errorf("bind address cannot be empty")
 	}
 	if !isLoopbackHost(cfg.BindAddr) {
-		if !cfg.AllowNonLocal {
-			return fmt.Errorf("refusing non-local bind address %q without -allow-non-local", cfg.BindAddr)
-		}
-		if len(strings.TrimSpace(cfg.AdminToken)) < 16 {
-			return fmt.Errorf("non-local bind address %q requires an admin token (>= 16 chars)", cfg.BindAddr)
-		}
+		return fmt.Errorf("non-local bind address %q is disabled; only loopback addresses (127.0.0.1, ::1, localhost) are permitted", cfg.BindAddr)
 	}
 	if cfg.EnableControls && len(strings.TrimSpace(cfg.AdminToken)) < 16 {
-		return fmt.Errorf("enabled operator controls require an admin token (>= 16 chars)")
+		return fmt.Errorf("enabled simulation controls require an explicit -admin-token or CG_WEB_ADMIN_TOKEN (>= 16 chars)")
 	}
 	return nil
 }
 
-func generateRandomToken() (string, error) {
-	buf := make([]byte, 24)
+func randomHexSuffix(numBytes int) string {
+	buf := make([]byte, numBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return "", err
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
-	return hex.EncodeToString(buf), nil
+	return hex.EncodeToString(buf)
 }
 
 func resolvePath(absRoot, p string) string {
@@ -169,11 +168,10 @@ func isDisposableLabContainer(name string) bool {
 }
 
 func main() {
-	bindAddr := flag.String("bind", "127.0.0.1", "HTTP listen IP/host (loopback by default)")
+	bindAddr := flag.String("bind", "127.0.0.1", "HTTP listen IP/host (loopback only)")
 	port := flag.Int("port", 8080, "Web dashboard HTTP listen port")
-	allowNonLocal := flag.Bool("allow-non-local", false, "Explicitly opt in to non-loopback HTTP binding (requires -admin-token)")
-	enableControls := flag.Bool("enable-controls", false, "Enable mutating lab simulation and reload controls (read-only by default)")
-	adminToken := flag.String("admin-token", os.Getenv("CG_WEB_ADMIN_TOKEN"), "Operator bearer/header token for protected controls")
+	enableControls := flag.Bool("enable-controls", false, "Enable disposable lab simulation endpoint (read-only by default; requires -admin-token or CG_WEB_ADMIN_TOKEN)")
+	adminToken := flag.String("admin-token", os.Getenv("CG_WEB_ADMIN_TOKEN"), "Operator bearer/header token for simulation controls (never logged)")
 	metricsURL := flag.String("metrics-url", "http://127.0.0.1:9115/metrics", "ContainerGuard Prometheus metrics endpoint")
 	dbPath := flag.String("db", "docs/evidence/containerguard_evidence.db", "SQLite evidence database path")
 	configPath := flag.String("config", "configs/containerguard.yaml", "YAML policy configuration path")
@@ -185,24 +183,13 @@ func main() {
 		log.Fatalf("Failed to resolve root dir: %v", err)
 	}
 
-	token := strings.TrimSpace(*adminToken)
-	if (*enableControls || !isLoopbackHost(*bindAddr)) && token == "" {
-		generated, gErr := generateRandomToken()
-		if gErr != nil {
-			log.Fatalf("Failed to generate operator token: %v", gErr)
-		}
-		token = generated
-		log.Printf("[cg-web] Generated ephemeral operator token (pass via X-CG-Token or Authorization: Bearer): %s", token)
-	}
-
 	mURL := strings.Replace(*metricsURL, "localhost", "127.0.0.1", 1)
 
 	cfg := Config{
 		BindAddr:       *bindAddr,
 		Port:           *port,
-		AllowNonLocal:  *allowNonLocal,
 		EnableControls: *enableControls,
-		AdminToken:     token,
+		AdminToken:     strings.TrimSpace(*adminToken),
 		MetricsURL:     mURL,
 		DBPath:         resolvePath(absRoot, *dbPath),
 		ConfigPath:     resolvePath(absRoot, *configPath),
@@ -216,11 +203,11 @@ func main() {
 	srv := NewServer(cfg)
 	srv.initDB()
 
-	// Background scraper & SSE broadcaster (observation only; never auto-spawns privileged daemons)
+	// Background scraper & SSE broadcaster (observation only; never auto-spawns or signals daemons)
 	go srv.broadcastLoop()
 
 	addr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.Port))
-	log.Printf("[cg-web] Listening on http://%s (read_only=%v, controls_enabled=%v)", addr, !cfg.EnableControls, cfg.EnableControls)
+	log.Printf("[cg-web] Listening on http://%s (read_only=%v, controls_enabled=%v, daemon_controls=disabled)", addr, !cfg.EnableControls, cfg.EnableControls)
 	log.Printf("[cg-web] Prometheus endpoint: %s", cfg.MetricsURL)
 	log.Printf("[cg-web] SQLite Database: %s", cfg.DBPath)
 
@@ -249,15 +236,15 @@ func NewServer(cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/api/status", s.requireReadAuth(s.handleStatus))
-	mux.HandleFunc("/api/events", s.requireReadAuth(s.handleEvents))
-	mux.HandleFunc("/api/alerts", s.requireReadAuth(s.handleAlerts))
-	mux.HandleFunc("/api/mitigations", s.requireReadAuth(s.handleMitigations))
-	mux.HandleFunc("/api/stream", s.requireReadAuth(s.handleSSE))
-	mux.HandleFunc("/api/query", s.requireReadAuth(s.handleSQLQuery))
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/events", s.handleEvents)
+	mux.HandleFunc("/api/alerts", s.handleAlerts)
+	mux.HandleFunc("/api/mitigations", s.handleMitigations)
+	mux.HandleFunc("/api/stream", s.handleSSE)
+	mux.HandleFunc("/api/query", s.handleSQLQuery)
 	mux.HandleFunc("/api/action/simulate", s.requireOperatorAuth(s.handleSimulate))
-	mux.HandleFunc("/api/action/hot-reload", s.requireOperatorAuth(s.handleHotReload))
-	mux.HandleFunc("/api/action/daemon", s.requireOperatorAuth(s.handleDaemonControl))
+	mux.HandleFunc("/api/action/hot-reload", s.handleDisabledDaemonControl)
+	mux.HandleFunc("/api/action/daemon", s.handleDisabledDaemonControl)
 	return mux
 }
 
@@ -292,27 +279,10 @@ func (s *Server) validSameOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
-	if isLoopbackHost(s.cfg.BindAddr) {
-		return isLoopbackHost(host)
-	}
-	return strings.EqualFold(host, s.cfg.BindAddr)
+	return isLoopbackHost(u.Hostname())
 }
 
-// requireReadAuth enforces bearer auth on read endpoints when non-local binding is active.
-func (s *Server) requireReadAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackHost(s.cfg.BindAddr) {
-			if !s.validToken(s.extractToken(r)) {
-				http.Error(w, "Unauthorized: valid operator token required for non-local access", http.StatusUnauthorized)
-				return
-			}
-		}
-		next(w, r)
-	}
-}
-
-// requireOperatorAuth enforces read-only gating, CSRF origin verification, and token auth on mutating actions.
+// requireOperatorAuth enforces read-only gating, CSRF origin verification, and token auth on simulation actions.
 func (s *Server) requireOperatorAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -320,7 +290,7 @@ func (s *Server) requireOperatorAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !s.cfg.EnableControls {
-			http.Error(w, "Forbidden: web console is in read-only mode (enable with -enable-controls)", http.StatusForbidden)
+			http.Error(w, "Forbidden: web console is in read-only mode (enable simulations with -enable-controls)", http.StatusForbidden)
 			return
 		}
 		if !s.validSameOrigin(r) {
@@ -335,6 +305,11 @@ func (s *Server) requireOperatorAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// handleDisabledDaemonControl disables unverified daemon PID stop/reload actions for Gate G0.
+func (s *Server) handleDisabledDaemonControl(w http.ResponseWriter, r *http.Request) {
+	http.Error(w, "Forbidden: daemon stop/reload controls via web console are disabled pending verified process authentication", http.StatusForbidden)
+}
+
 func (s *Server) initDB() {
 	if _, err := os.Stat(s.cfg.DBPath); err == nil {
 		db, err := sql.Open("sqlite", s.cfg.DBPath+"?mode=ro&_journal=WAL")
@@ -343,23 +318,6 @@ func (s *Server) initDB() {
 			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s", s.cfg.DBPath)
 		}
 	}
-}
-
-func (s *Server) detectDaemon() {
-	out, err := exec.Command("pgrep", "-f", "bin/containerguard").Output()
-	if err == nil {
-		pids := strings.Fields(string(out))
-		if len(pids) > 0 {
-			pid, _ := strconv.Atoi(pids[0])
-			s.mu.Lock()
-			s.daemonPID = pid
-			s.mu.Unlock()
-			return
-		}
-	}
-	s.mu.Lock()
-	s.daemonPID = 0
-	s.mu.Unlock()
 }
 
 func (s *Server) scrapeMetrics() map[string]float64 {
@@ -427,7 +385,6 @@ func (s *Server) getContainers() []ContainerInfo {
 }
 
 func (s *Server) buildStatusSnapshot() StatusResponse {
-	s.detectDaemon()
 	metrics := s.scrapeMetrics()
 	containers := s.getContainers()
 	kernelOut, _ := exec.Command("uname", "-r").Output()
@@ -439,13 +396,8 @@ func (s *Server) buildStatusSnapshot() StatusResponse {
 
 	proof := fmt.Sprintf("%.0f (Hooks) = %.0f (Submissions) + %.0f (Drops)", hooks, submits, drops)
 
-	s.mu.RLock()
-	daemonPID := s.daemonPID
-	s.mu.RUnlock()
-
 	return StatusResponse{
-		DaemonRunning:   daemonPID > 0 && len(metrics) > 0,
-		DaemonPID:       daemonPID,
+		DaemonRunning:   len(metrics) > 0,
 		KernelVersion:   strings.TrimSpace(string(kernelOut)),
 		Metrics:         metrics,
 		InvariantValid:  invSat,
@@ -453,6 +405,7 @@ func (s *Server) buildStatusSnapshot() StatusResponse {
 		Containers:      containers,
 		ReadOnly:        !s.cfg.EnableControls,
 		ControlsEnabled: s.cfg.EnableControls,
+		DaemonCtrlState: "disabled",
 		BindAddr:        s.cfg.BindAddr,
 		LastUpdated:     time.Now().UTC().Format("15:04:05 UTC"),
 	}
@@ -689,36 +642,103 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(mitigations)
 }
 
-func (s *Server) queryObservedForContainer(containerName string) ([]ObservedAlert, []ObservedMitigation) {
+func parseRFC3339Time(ts string) (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// queryObservedForContainerID retrieves ONLY alerts and mitigation records matching
+// the immutable Docker container ID and strictly within the current simulation time window.
+func (s *Server) queryObservedForContainerID(containerID string, windowStart time.Time) ([]ObservedAlert, []ObservedMitigation) {
 	var alerts []ObservedAlert
 	var mitigs []ObservedMitigation
-	if s.db == nil {
+	if s.db == nil || strings.TrimSpace(containerID) == "" {
 		return alerts, mitigs
 	}
 
-	aRows, err := s.db.Query(`SELECT id, rule_id, severity, action FROM alerts WHERE container_name = ? ORDER BY seq_num DESC LIMIT 10`, containerName)
+	matchedAlertIDs := make(map[string]bool)
+
+	aRows, err := s.db.Query(
+		`SELECT id, rule_id, severity, action, timestamp FROM alerts WHERE container_id = ? ORDER BY seq_num DESC LIMIT 50`,
+		containerID,
+	)
 	if err == nil {
 		defer aRows.Close()
 		for aRows.Next() {
 			var a ObservedAlert
-			_ = aRows.Scan(&a.ID, &a.RuleID, &a.Severity, &a.Action)
-			alerts = append(alerts, a)
+			_ = aRows.Scan(&a.ID, &a.RuleID, &a.Severity, &a.Action, &a.Timestamp)
+			parsed, ok := parseRFC3339Time(a.Timestamp)
+			if ok && !parsed.Before(windowStart) {
+				alerts = append(alerts, a)
+				matchedAlertIDs[a.ID] = true
+			}
 		}
 	}
 
-	mRows, err := s.db.Query(`SELECT id, rule_id, action_taken, mode, success, message FROM mitigations WHERE container_name = ? ORDER BY rowid DESC LIMIT 10`, containerName)
+	mRows, err := s.db.Query(
+		`SELECT id, alert_id, rule_id, action_taken, mode, success, message, timestamp FROM mitigations WHERE container_id = ? ORDER BY rowid DESC LIMIT 50`,
+		containerID,
+	)
 	if err == nil {
 		defer mRows.Close()
 		for mRows.Next() {
 			var m ObservedMitigation
 			var succ int
-			_ = mRows.Scan(&m.ID, &m.RuleID, &m.ActionTaken, &m.Mode, &succ, &m.Message)
+			_ = mRows.Scan(&m.ID, &m.AlertID, &m.RuleID, &m.ActionTaken, &m.Mode, &succ, &m.Message, &m.Timestamp)
 			m.Success = (succ == 1)
-			mitigs = append(mitigs, m)
+			parsed, ok := parseRFC3339Time(m.Timestamp)
+			if (ok && !parsed.Before(windowStart)) || matchedAlertIDs[m.AlertID] {
+				mitigs = append(mitigs, m)
+			}
 		}
 	}
 
 	return alerts, mitigs
+}
+
+// summarizeObservedSimulation clearly separates detection, audit recommendations,
+// executed containment, and actual containment success without conflating audit alerts with kills.
+func summarizeObservedSimulation(resp *SimulationResponse, obsAlerts []ObservedAlert, obsMitigs []ObservedMitigation) {
+	resp.ObservedAlerts = obsAlerts
+	resp.ObservedMitigations = obsMitigs
+	resp.ActivityDetected = len(obsAlerts) > 0
+
+	var rules []string
+	var recs []string
+	seenRec := make(map[string]bool)
+	for _, a := range obsAlerts {
+		rules = append(rules, fmt.Sprintf("%s (%s)", a.RuleID, a.Severity))
+		rec := fmt.Sprintf("%s: recommended=%s (severity=%s)", a.RuleID, a.Action, a.Severity)
+		if !seenRec[rec] {
+			seenRec[rec] = true
+			recs = append(recs, rec)
+		}
+	}
+	if len(rules) > 0 {
+		resp.RuleTriggered = strings.Join(rules, ", ")
+	} else {
+		resp.RuleTriggered = "NONE"
+	}
+	resp.RecommendedActions = recs
+
+	var executed []ObservedMitigation
+	containmentSucceeded := false
+	for _, m := range obsMitigs {
+		isDestructive := m.ActionTaken == "kill" || m.ActionTaken == "freeze" || m.ActionTaken == "quarantine"
+		if m.Mode == "enforce" && isDestructive {
+			executed = append(executed, m)
+			if m.Success {
+				containmentSucceeded = true
+			}
+		}
+	}
+	resp.ExecutedMitigations = executed
+	resp.ContainmentSucceeded = containmentSucceeded
 }
 
 func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
@@ -736,43 +756,46 @@ func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
 	// Enforce explicit disposable lab container allowlist; never touch baseline containers.
 	targetName := strings.TrimSpace(req.ContainerID)
+	var containerID string
 	createdEphemeral := false
 	if targetName != "" {
 		if !isDisposableLabContainer(targetName) {
 			http.Error(w, fmt.Sprintf("Forbidden: container %q is not an allowlisted disposable lab container (must begin with %q)", targetName, disposablePrefix), http.StatusForbidden)
 			return
 		}
-		lblOut, err := exec.Command("docker", "inspect", "--format", "{{index .Config.Labels \"containerguard.disposable\"}}", targetName).Output()
-		if err != nil || strings.TrimSpace(string(lblOut)) != "true" {
+		lblOut, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.Id}}\t{{index .Config.Labels \"containerguard.disposable\"}}", targetName).Output()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Forbidden: disposable target container %q could not be verified", targetName), http.StatusForbidden)
+			return
+		}
+		parts := strings.SplitN(strings.TrimSpace(string(lblOut)), "\t", 2)
+		if len(parts) != 2 || parts[1] != "true" || len(parts[0]) < 12 {
 			http.Error(w, fmt.Sprintf("Forbidden: target container %q missing required label %s", targetName, disposableLabel), http.StatusForbidden)
 			return
 		}
+		containerID = parts[0]
 	} else {
-		randSuffix, _ := generateRandomToken()
-		if len(randSuffix) > 8 {
-			randSuffix = randSuffix[:8]
-		}
-		targetName = fmt.Sprintf("%s%d-%s", disposablePrefix, time.Now().Unix(), randSuffix)
+		targetName = fmt.Sprintf("%s%d-%s", disposablePrefix, time.Now().Unix(), randomHexSuffix(4))
 		createdEphemeral = true
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-
-	start := time.Now()
+	start := time.Now().UTC()
 	resp := SimulationResponse{
 		Success:       true,
-		Target:        targetName,
+		TargetName:    targetName,
 		RuleTriggered: "NONE",
-		ActionTaken:   "none",
-		Timestamp:     time.Now().UTC().Format("15:04:05 UTC"),
+		Timestamp:     start.Format("15:04:05 UTC"),
 	}
 
 	if createdEphemeral {
 		createCmd := exec.CommandContext(ctx, "docker", "run", "-d", "--label", disposableLabel, "--name", targetName, "busybox:latest", "sleep", "60")
-		if out, err := createCmd.CombinedOutput(); err != nil {
+		out, err := createCmd.CombinedOutput()
+		if err != nil {
 			resp.Success = false
 			resp.Output = "Failed to launch disposable lab container: " + strings.TrimSpace(string(out))
 			resp.DurationMs = time.Since(start).Milliseconds()
@@ -780,65 +803,56 @@ func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
+		containerID = strings.TrimSpace(string(out))
 		defer func() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cleanCancel()
-			_ = exec.CommandContext(cleanCtx, "docker", "rm", "-f", targetName).Run()
+			_ = exec.CommandContext(cleanCtx, "docker", "rm", "-f", containerID).Run()
 		}()
 	}
+
+	resp.TargetContainerID = containerID
+	windowStart := time.Now().UTC()
+	resp.WindowStartUTC = windowStart.Format(time.RFC3339Nano)
 
 	var cmdOut []byte
 	var cmdErr error
 	switch req.Type {
 	case "writable_exec":
-		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "sh", "-c", "echo '#!/bin/sh' > /tmp/malicious.sh && chmod +x /tmp/malicious.sh && /tmp/malicious.sh").CombinedOutput()
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", containerID, "sh", "-c", "echo '#!/bin/sh' > /tmp/malicious.sh && chmod +x /tmp/malicious.sh && /tmp/malicious.sh").CombinedOutput()
 	case "breakout":
-		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "nsenter", "--help").CombinedOutput()
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", containerID, "nsenter", "--help").CombinedOutput()
 	case "shell_ingress":
-		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "/bin/sh", "-c", "id; uptime").CombinedOutput()
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", containerID, "/bin/sh", "-c", "id; uptime").CombinedOutput()
 	case "benign":
-		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", targetName, "sh", "-c", "ls -la / && date").CombinedOutput()
+		cmdOut, cmdErr = exec.CommandContext(ctx, "docker", "exec", containerID, "sh", "-c", "ls -la / && date").CombinedOutput()
 	default:
 		http.Error(w, "Unknown simulation type: "+req.Type, http.StatusBadRequest)
 		return
 	}
 
-	// Poll up to 1.2s for real telemetry correlation in SQLite (or fall back gracefully if no DB)
+	// Poll up to 1.2s for real telemetry correlation strictly scoped by immutable container_id and windowStart
 	var obsAlerts []ObservedAlert
 	var obsMitigs []ObservedMitigation
 	deadline := time.Now().Add(1200 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		obsAlerts, obsMitigs = s.queryObservedForContainer(targetName)
+		obsAlerts, obsMitigs = s.queryObservedForContainerID(containerID, windowStart)
 		if len(obsAlerts) > 0 && len(obsMitigs) > 0 {
 			break
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	inspectOut, _ := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", targetName).Output()
+	inspectOut, _ := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Running}}", containerID).Output()
 	resp.ContainerRunningAfter = strings.TrimSpace(string(inspectOut)) == "true"
-	resp.ObservedAlerts = obsAlerts
-	resp.ObservedMitigations = obsMitigs
-	resp.Intercepted = len(obsAlerts) > 0
-
-	if len(obsAlerts) > 0 {
-		var rules []string
-		for _, a := range obsAlerts {
-			rules = append(rules, fmt.Sprintf("%s (%s)", a.RuleID, a.Severity))
-		}
-		resp.RuleTriggered = strings.Join(rules, ", ")
-	}
-	if len(obsMitigs) > 0 {
-		var actions []string
-		for _, m := range obsMitigs {
-			actions = append(actions, fmt.Sprintf("%s [%s, success=%v]", m.ActionTaken, m.Mode, m.Success))
-		}
-		resp.ActionTaken = strings.Join(actions, "; ")
-	}
+	summarizeObservedSimulation(&resp, obsAlerts, obsMitigs)
 
 	resp.Output = fmt.Sprintf(
-		"Simulation type=%q executed in disposable container %q (cmd_err=%v).\nObserved Alerts: %d | Observed Mitigations: %d | Container Running After: %v\nCommand Output:\n%s",
-		req.Type, targetName, cmdErr, len(obsAlerts), len(obsMitigs), resp.ContainerRunningAfter, strings.TrimSpace(string(cmdOut)),
+		"Simulation type=%q in container %s (id=%s, cmd_err=%v)\nWindow Start: %s\nActivity Detected: %v (%d alert(s)) | Audit Recommendations: %v | Executed Enforce Mitigations: %d | Containment Succeeded: %v | Running After: %v\nCommand Output:\n%s",
+		req.Type, targetName, containerID[:minLen(12, len(containerID))], cmdErr,
+		resp.WindowStartUTC, resp.ActivityDetected, len(obsAlerts), resp.RecommendedActions,
+		len(resp.ExecutedMitigations), resp.ContainmentSucceeded, resp.ContainerRunningAfter,
+		strings.TrimSpace(string(cmdOut)),
 	)
 
 	resp.DurationMs = time.Since(start).Milliseconds()
@@ -846,68 +860,11 @@ func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func (s *Server) handleHotReload(w http.ResponseWriter, r *http.Request) {
-	s.detectDaemon()
-	s.mu.RLock()
-	pid := s.daemonPID
-	s.mu.RUnlock()
-
-	if pid <= 0 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"success": false,
-			"error":   "ContainerGuard daemon is not currently running",
-		})
-		return
+func minLen(a, b int) int {
+	if a < b {
+		return a
 	}
-
-	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"success": false,
-			"error":   err.Error(),
-		})
-		return
-	}
-
-	time.Sleep(300 * time.Millisecond)
-	metrics := s.scrapeMetrics()
-	drops := metrics["containerguard_ringbuf_reserve_drops_total"]
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":        true,
-		"message":        fmt.Sprintf("SIGHUP sent to PID %d. Active YAML configuration reloaded.", pid),
-		"events_dropped": drops,
-		"invariant":      len(metrics) > 0 && metrics["containerguard_loss_invariant_satisfied"] == 1,
-		"timestamp":      time.Now().UTC().Format("15:04:05 UTC"),
-	})
-}
-
-func (s *Server) handleDaemonControl(w http.ResponseWriter, r *http.Request) {
-	action := r.URL.Query().Get("action")
-	if action == "stop" {
-		s.detectDaemon()
-		s.mu.RLock()
-		pid := s.daemonPID
-		s.mu.RUnlock()
-		if pid > 0 {
-			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-				http.Error(w, "Failed to signal daemon: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			s.mu.Lock()
-			s.daemonPID = 0
-			s.mu.Unlock()
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "status": "stopped"})
-		return
-	}
-
-	http.Error(w, "Unsupported daemon control action", http.StatusBadRequest)
+	return b
 }
 
 var allowlistedPresets = map[string]string{

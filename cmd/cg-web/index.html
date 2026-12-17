@@ -61,12 +61,9 @@
         </div>
       </div>
 
-      <!-- Action Buttons & Clock -->
+      <!-- Action Buttons & Clock (daemon controls permanently disabled for Gate G0) -->
       <div class="flex items-center gap-3">
-        <button onclick="triggerHotReload()" id="btn-reload" disabled class="text-xs font-semibold px-3.5 py-2 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 transition flex items-center gap-1.5 shadow-xs disabled:cursor-not-allowed">
-          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
-          SIGHUP Reload
-        </button>
+        <span class="text-xs font-mono px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 border border-slate-200">Daemon Controls: Disabled (G0)</span>
         <span class="text-xs font-mono text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200" id="last-update">--:--:--</span>
       </div>
 
@@ -401,26 +398,21 @@
       const badge = document.getElementById('mode-badge');
       const banner = document.getElementById('controls-banner');
       const tokenInput = document.getElementById('operator-token');
-      const reloadBtn = document.getElementById('btn-reload');
       const controlBtns = document.querySelectorAll('[data-control-btn]');
 
       if (controlsEnabled) {
-        badge.textContent = 'CONTROLS ACTIVE';
+        badge.textContent = 'SIMULATIONS ACTIVE';
         badge.className = 'text-xs px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 font-mono font-semibold border border-amber-300';
-        banner.textContent = 'Controls enabled for disposable cg-lab-* containers. Operator X-CG-Token required.';
+        banner.textContent = 'Disposable cg-lab-* simulations enabled (X-CG-Token required; daemon controls remain disabled).';
         banner.className = 'text-xs text-slate-600 mt-0.5';
         tokenInput.classList.remove('hidden');
-        reloadBtn.disabled = false;
-        reloadBtn.className = 'text-xs font-semibold px-3.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 transition flex items-center gap-1.5 shadow-xs';
         controlBtns.forEach(b => { b.disabled = false; });
       } else {
         badge.textContent = 'READ-ONLY';
         badge.className = 'text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono font-semibold border border-slate-300';
-        banner.textContent = 'Read-only observer mode active. Mutating simulations and reloads are disabled.';
+        banner.textContent = 'Read-only observer mode active. Mutating simulations and daemon controls are disabled.';
         banner.className = 'text-xs text-amber-700 font-medium mt-0.5';
         tokenInput.classList.add('hidden');
-        reloadBtn.disabled = true;
-        reloadBtn.className = 'text-xs font-semibold px-3.5 py-2 rounded-lg bg-slate-100 text-slate-400 border border-slate-200 transition flex items-center gap-1.5 shadow-xs disabled:cursor-not-allowed';
         controlBtns.forEach(b => { b.disabled = true; });
       }
     }
@@ -619,8 +611,8 @@
         }
         const data = await res.json();
         timeSpan.textContent = data.timestamp + ' (' + data.duration_ms + 'ms)';
-        text.textContent = `[OBSERVED] Intercepted: ${data.intercepted}\n[RULE] ${data.rule_triggered}\n[ACTION] ${data.action_taken}\n[TARGET] ${data.target} (running_after=${data.container_running_after})\n\n${data.output}`;
-        showToast('Simulation Completed', `Observed alerts: ${(data.observed_alerts || []).length} in ${data.duration_ms}ms`, 'success');
+        text.textContent = `[ACTIVITY DETECTED] ${data.activity_detected} (${(data.observed_alerts || []).length} alert(s): ${data.rule_triggered})\n[AUDIT RECOMMENDATIONS] ${(data.recommended_actions || []).join('; ') || 'none'}\n[EXECUTED ENFORCE MITIGATIONS] ${(data.executed_mitigations || []).length}\n[CONTAINMENT SUCCEEDED] ${data.containment_succeeded}\n[TARGET] ${data.target_name} (id=${data.target_container_id}, running_after=${data.container_running_after})\n\n${data.output}`;
+        showToast('Simulation Completed', `Detected=${data.activity_detected}, Containment=${data.containment_succeeded} (${data.duration_ms}ms)`, 'success');
         fetchEvents();
         fetchAlerts();
         fetchMitigations();
@@ -628,30 +620,6 @@
       } catch (e) {
         text.textContent = 'Error executing simulation: ' + e.message;
         showToast('Simulation Error', e.message, 'error');
-      }
-    }
-
-    async function triggerHotReload() {
-      const btn = document.getElementById('btn-reload');
-      const orig = btn.textContent;
-      btn.textContent = 'Reloading...';
-      try {
-        const res = await fetch('/api/action/hot-reload', {
-          method: 'POST',
-          headers: operatorHeaders()
-        });
-        if (!res.ok) {
-          const msg = await res.text();
-          showToast('Reload Denied', msg, 'error');
-          return;
-        }
-        const data = await res.json();
-        showToast('SIGHUP Reload', data.message || 'Reloaded', 'success');
-        fetchStatus();
-      } catch (e) {
-        showToast('Reload Error', e.message, 'error');
-      } finally {
-        btn.textContent = orig;
       }
     }
 

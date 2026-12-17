@@ -42,7 +42,6 @@ func loadAndValidatePolicy(
 	if mitigationMode != "" && mitigationMode != "audit" && mitigationMode != "enforce" {
 		return nil, nil, false, fmt.Errorf("invalid -mode flag %q: must be 'audit' or 'enforce'", mitigationMode)
 	}
-	auditLocked := (mitigationMode == "audit")
 
 	var policyMgr *policy.Manager
 	var activePolicy *policy.Config
@@ -87,6 +86,10 @@ func loadAndValidatePolicy(
 		}
 		return nil, nil, false, fmt.Errorf("effective policy failed validation: %w", err)
 	}
+
+	// Lock audit-only operation across all subsequent SIGHUP reloads unless enforcement
+	// was explicitly authorized at startup (activePolicy.Mitigation.Mode == "enforce").
+	auditLocked := (activePolicy.Mitigation.Mode != "enforce")
 	return policyMgr, activePolicy, auditLocked, nil
 }
 
@@ -165,10 +168,10 @@ func main() {
 			activePolicy.Export.Prometheus.ListenAddr, activePolicy.Export.Prometheus.Path)
 	}
 
-	// 4. Initialize Mitigation Engine
+	// 4. Initialize Mitigation Engine (active containment remains disabled for current audit-only stage)
 	mitigEngine := mitigation.NewEngine(activePolicy.Mitigation)
-	log.Printf("[mitigation] Runtime containment engine active (mode: %s, default_action: %s)",
-		strings.ToUpper(activePolicy.Mitigation.Mode), activePolicy.Mitigation.DefaultAction)
+	log.Printf("[mitigation] Runtime engine initialized (effective_mode: %s, audit_lock: %v, active_containment_stage_enabled: %v, default_action: %s)",
+		strings.ToUpper(activePolicy.Mitigation.Mode), auditLocked, mitigEngine.ActiveContainmentEnabled(), activePolicy.Mitigation.DefaultAction)
 
 	// 5. Initialize Network Correlator & Session Inspector
 	networkCorrelator := network.NewCorrelator()
