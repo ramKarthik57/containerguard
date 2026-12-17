@@ -11,7 +11,7 @@ Gate G1 extends ContainerGuard from standalone Docker monitoring to **audit-only
 ## 2. Shared-Kernel `kind` Architecture & Preferred Mode Selection
 
 ### 2.1 Laboratory Topology
-The local Kubernetes testbed (`containerguard-g1`, [kind-config.yaml](file:///home/ram/ebpf-smoke-test/deployments/kind/kind-config.yaml)) consists of:
+The local Kubernetes testbed (`containerguard-g1`, [kind-config.yaml](../deployments/kind/kind-config.yaml)) consists of:
 - `containerguard-g1-control-plane` (control-plane + canary zone)
 - `containerguard-g1-worker` (`topology.kubernetes.io/zone=lab-az-1`)
 - `containerguard-g1-worker2` (`topology.kubernetes.io/zone=lab-az-2`)
@@ -23,7 +23,7 @@ On host-nested `kind`, a container cgroup appears as:
 ```
 /sys/fs/cgroup/system.slice/docker-<nodeDockerID>.scope/kubelet.slice/kubelet-kubepods.slice/.../kubelet-kubepods-<qos>-pod<pod_uid>.slice/cri-containerd-<64hexContainerID>.scope
 ```
-If a workload spawns descendant sub-cgroups beneath `cri-containerd-<cid>.scope/...`, `ScanCgroupTree` ([cgroup_discovery.go](file:///home/ram/ebpf-smoke-test/internal/k8s/cgroup_discovery.go)) strictly preserves only canonical runtime container roots (`IsCanonicalContainerRoot=true`) in `ByContainerID` and tracks children separately in `DescendantsByContainerID`. Syscalls in descendant sub-cgroups still attribute to the owning Pod/Tenant while exposing only the canonical `CgroupID`/`CgroupPath` via `CanonicalContainers()`, preventing double-counting in Gate G2/G3 resource telemetry.
+If a workload spawns descendant sub-cgroups beneath `cri-containerd-<cid>.scope/...`, `ScanCgroupTree` ([cgroup_discovery.go](../internal/k8s/cgroup_discovery.go)) strictly preserves only canonical runtime container roots (`IsCanonicalContainerRoot=true`) in `ByContainerID` and tracks children separately in `DescendantsByContainerID`. Syscalls in descendant sub-cgroups still attribute to the owning Pod/Tenant while exposing only the canonical `CgroupID`/`CgroupPath` via `CanonicalContainers()`, preventing double-counting in Gate G2/G3 resource telemetry.
 
 ### 2.3 Preferred Collector Mode & Shared-Kernel DaemonSet Limitation
 - **Preferred Mode for WSL2 Gate G2/G3 Experiments — Unified Single-Kernel Host Collector (`HybridResolver`):** Attaches one eBPF instance to the shared kernel, monitors both `containerguard-g1` pods and standalone Docker containers (`cg-test-a`), excludes `temporalguard-lab` via `ExcludedKindNodeIDs`, eliminates multi-attachment overhead, and keeps exact single-kernel `Hooks = Submissions + Drops` accounting.
@@ -33,11 +33,11 @@ If a workload spawns descendant sub-cgroups beneath `cri-containerd-<cid>.scope/
 
 ## 3. Trusted Tenant Mapping & Bounded Metadata Freshness
 
-1. **Administrator-Controlled Tenant Hierarchy (`G1-004`, [tenant.go](file:///home/ram/ebpf-smoke-test/internal/k8s/tenant.go)):**
+1. **Administrator-Controlled Tenant Hierarchy (`G1-004`, [tenant.go](../internal/k8s/tenant.go)):**
    1. Explicit administrator YAML `tenant_namespace_map` (`confidence: exact`)
    2. Cluster-admin `Namespace` labels (`containerguard.io/tenant`, `tenant.containerguard.io/name`, `confidence: high`)
    3. Workload `Pod` labels are **untrusted advisory labels**: conflicting pod labels never override administrator mappings (override is rejected with `confidence: conflicted` and full provenance in `tenant_source`). Standalone pod labels without admin namespace authority stay `UNMAPPED` unless `allow_pod_label_fallback: true` is explicitly configured. Conflicting admin signals fail closed as `CONFLICT`. Never assumes namespace name == tenant.
-2. **Bounded Freshness & Monotonic Sync (`G1-001`, [resolver.go](file:///home/ram/ebpf-smoke-test/internal/k8s/resolver.go)):**
+2. **Bounded Freshness & Monotonic Sync (`G1-001`, [resolver.go](../internal/k8s/resolver.go)):**
    - Cached mappings remain `RESOLVED` only while `lastSyncOK == true` and `age <= metadata_ttl` (default `15s`). During Kubernetes API outages or TTL expiry, cached workloads downgrade to `STALE_MAPPING` (`is_stale=true`, `k8s_api_cache_expired`), newly discovered pods fail closed as `UNRESOLVED` with empty K8s/tenant fields, and recovery automatically restores `RESOLVED`. Monotonic sync generation numbers prevent slower concurrent syncs from overwriting newer metadata.
 
 ---

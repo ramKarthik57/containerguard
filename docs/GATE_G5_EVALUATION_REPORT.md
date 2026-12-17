@@ -6,7 +6,7 @@
 ---
 
 ## 1. Evaluated Datasets & Read-Only Verification (`scripts/gate_g5_eval.py`)
-Re-evaluated **2,295** execution events, **1,217** resource samples, **19** correlation records, and **1** end-to-end dry-run containment plan across `g2_run_20261217T_closure`, `g3_run_20261217T_closure`, and `g4_run_20261217T_e2e_dryrun` using read-only SQLite connections (`?mode=ro`) and `PRAGMA integrity_check = ok` ([g5_evaluation_metrics.txt](file:///home/ram/ebpf-smoke-test/docs/evidence/gate_g5/g5_evaluation_metrics.txt)).
+Re-evaluated **2,295** execution events, **1,217** resource samples, **19** correlation records, and **1** end-to-end dry-run containment plan across `g2_run_20261217T_closure`, `g3_run_20261217T_closure`, and `g4_run_20261217T_e2e_dryrun` using read-only SQLite connections (`?mode=ro`) and `PRAGMA integrity_check = ok` ([g5_evaluation_metrics.txt](../docs/evidence/gate_g5/g5_evaluation_metrics.txt)).
 
 ## 2. Correlation Classification Breakdown (Corrected Methodology)
 Out of **19** total correlation records:

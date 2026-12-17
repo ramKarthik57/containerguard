@@ -1,7 +1,7 @@
 # ContainerGuard Gate G3 — Cross-Tenant Impact Correlation Architecture & Mathematical Methodology
 
 ## 1. Purpose & Trust Boundaries
-Gate G3 adds an isolated, asynchronous, read-only correlation subsystem ([internal/correlation](file:///home/ram/ebpf-smoke-test/internal/correlation/engine.go)) integrating:
+Gate G3 adds an isolated, asynchronous, read-only correlation subsystem ([internal/correlation](../internal/correlation/engine.go)) integrating:
 1. Committed eBPF execution events and security alerts (`detection.Alert`),
 2. Administrator-verified Kubernetes & container runtime identities (`WorkloadRef`, `tenant_source`, `attribution_confidence`),
 3. Gate G2 cgroup v2 resource & PSI samples (`resource.ResourceSample`),
@@ -12,9 +12,9 @@ All correlation operates strictly in `mode: audit` with containment stage-disabl
 ---
 
 ## 2. Preflight Safeguards & Measurement Eligibility (`internal/resource/eligibility.go`)
-1. **Per-Domain Eligibility Validation:** Consumers never rely on `ResourceSample.IsDeltaValid` as blanket proof that every metric is usable. [ValidateEligibility](file:///home/ram/ebpf-smoke-test/internal/resource/eligibility.go) validates each domain independently (`cpu`, `memory`, `memory_events`, `io`, `cpu_psi`, `memory_psi`, `io_psi`) for identity (`ContainerID != ""`, `CgroupID != 0`, matching `Generation`), run status (`!RunInvalidated`), freshness (`MaxAge`), positive actual sampling interval (`IntervalSeconds`), finite non-negative values, `Status == StatusAvailable`, and domain `HasValidDelta`.
-2. **All-Path Isolation & Positive Bounds:** [prepareExclusiveResourcePaths](file:///home/ram/ebpf-smoke-test/cmd/containerguard/main.go) validates `events_log`, `alerts_log`, `mitigations_log`, `resources_log`, `correlations_log`, and `sqlite.path` before opening any sinks, and [policy.Validate](file:///home/ram/ebpf-smoke-test/internal/policy/policy.go) rejects Gate G3 / bounded research configs unless `max_samples > 0` or `max_duration > 0`.
-3. **Split-Write & Shutdown-Timeout Run Invalidation:** [resource/sink.go](file:///home/ram/ebpf-smoke-test/internal/resource/sink.go) and [correlation/sink.go](file:///home/ram/ebpf-smoke-test/internal/correlation/sink.go) persist SQLite first and JSONL second (`O_CREATE|O_EXCL`). If JSONL write fails after SQLite succeeds, `ErrSplitWriteInvalidated` is raised, a `.invalid` sidecar file is written, and SQLite `run_manifests` marks the run `invalid_split_write`. Shutdown drain timeouts mark `invalid_shutdown_timeout`. Any invalidated run fails `IsRunValidForResearch` and collapses correlation classification to `insufficient_evidence`.
+1. **Per-Domain Eligibility Validation:** Consumers never rely on `ResourceSample.IsDeltaValid` as blanket proof that every metric is usable. [ValidateEligibility](../internal/resource/eligibility.go) validates each domain independently (`cpu`, `memory`, `memory_events`, `io`, `cpu_psi`, `memory_psi`, `io_psi`) for identity (`ContainerID != ""`, `CgroupID != 0`, matching `Generation`), run status (`!RunInvalidated`), freshness (`MaxAge`), positive actual sampling interval (`IntervalSeconds`), finite non-negative values, `Status == StatusAvailable`, and domain `HasValidDelta`.
+2. **All-Path Isolation & Positive Bounds:** [prepareExclusiveResourcePaths](../cmd/containerguard/main.go) validates `events_log`, `alerts_log`, `mitigations_log`, `resources_log`, `correlations_log`, and `sqlite.path` before opening any sinks, and [policy.Validate](../internal/policy/policy.go) rejects Gate G3 / bounded research configs unless `max_samples > 0` or `max_duration > 0`.
+3. **Split-Write & Shutdown-Timeout Run Invalidation:** [resource/sink.go](../internal/resource/sink.go) and [correlation/sink.go](../internal/correlation/sink.go) persist SQLite first and JSONL second (`O_CREATE|O_EXCL`). If JSONL write fails after SQLite succeeds, `ErrSplitWriteInvalidated` is raised, a `.invalid` sidecar file is written, and SQLite `run_manifests` marks the run `invalid_split_write`. Shutdown drain timeouts mark `invalid_shutdown_timeout`. Any invalidated run fails `IsRunValidForResearch` and collapses correlation classification to `insufficient_evidence`.
 
 ---
 

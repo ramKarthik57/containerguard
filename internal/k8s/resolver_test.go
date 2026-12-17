@@ -222,14 +222,14 @@ func TestK8sMultiWorkerMultiTenantLifecycleAndNoGuessing(t *testing.T) {
 
 	// 4. Pod recreation with SAME name (alpha-api) but NEW UID & NEW cgroup/containerID;
 	//    AND container restart in beta-ledger (SAME PodUID, NEW containerID & cgroupID).
-	_ = os.RemoveAll(dirAlpha1)
-	_ = os.RemoveAll(dirBeta)
 	uidAlpha1New := "aaaa1111-0000-4000-8000-000000000999"
 	cidAlpha1New := "dddd111111111111111111111111111111111111111111111111111111111999"
 	inoAlpha1New, _ := makePodCgroupDir(t, cgRoot, node1Docker, uidAlpha1New, cidAlpha1New)
 
 	cidBetaRestarted := "bbbb222222222222222222222222222222222222222222222222222222222222"
 	inoBetaRestarted, _ := makePodCgroupDir(t, cgRoot, node2Docker, uidBeta, cidBetaRestarted)
+	_ = os.RemoveAll(dirAlpha1)
+	_ = os.RemoveAll(dirBeta)
 
 	api.mu.Lock()
 	api.pods[0] = PodInfo{

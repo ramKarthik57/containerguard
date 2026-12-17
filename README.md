@@ -86,7 +86,8 @@ go build -o build/bin/cg-web ./cmd/cg-web
 go test -v -race -count=1 ./...
 ```
 
-### Offline Historical Playback (No Root Required)
+### Offline Historical Playback (Requires Preserved Gate G4 Dataset)
+> **Note:** Private experimental SQLite databases (`docs/evidence/gate_g4/...`) are intentionally excluded from the public GitHub branch. To run offline playback, place the preserved `containerguard_g4_run_20261217T_e2e_dryrun.db` in `docs/evidence/gate_g4/runs/g4_run_20261217T_e2e_dryrun/` first:
 ```bash
 ./scripts/first_review_demo.sh offline
 # Open http://127.0.0.1:8080
