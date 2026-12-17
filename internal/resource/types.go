@@ -34,6 +34,7 @@ type CPUTelemetry struct {
 	Weight              uint64             `json:"weight"`
 
 	HasValidDelta       bool     `json:"has_valid_delta"`
+	DeltaNote           string   `json:"delta_note,omitempty"`
 	CoresConsumed       float64  `json:"cores_consumed"`        // logical CPU cores (e.g. 0.50 = 50% of 1 core)
 	PercentSingleCPU    float64  `json:"percent_single_cpu"`    // % of 1 logical CPU (can exceed 100% if multi-core)
 	QuotaUtilizationPct *float64 `json:"quota_utilization_pct"` // nil when quota is unlimited or delta invalid
@@ -45,18 +46,19 @@ type CPUTelemetry struct {
 
 // MemoryEvents captures cumulative kernel cgroup v2 memory.events counters and per-interval deltas.
 type MemoryEvents struct {
-	Status       AvailabilityStatus `json:"status"`
-	ErrorNote    string             `json:"error_note,omitempty"`
-	Low          uint64             `json:"low"`
-	High         uint64             `json:"high"`
-	Max          uint64             `json:"max"`
-	OOM          uint64             `json:"oom"`
-	OOMKill      uint64             `json:"oom_kill"`
-	OOMGroupKill uint64             `json:"oom_group_kill"`
-	DeltaHigh    uint64             `json:"delta_high"`
-	DeltaMax     uint64             `json:"delta_max"`
-	DeltaOOM     uint64             `json:"delta_oom"`
-	DeltaOOMKill uint64             `json:"delta_oom_kill"`
+	Status        AvailabilityStatus `json:"status"`
+	HasValidDelta bool               `json:"has_valid_delta"`
+	ErrorNote     string             `json:"error_note,omitempty"`
+	Low           uint64             `json:"low"`
+	High          uint64             `json:"high"`
+	Max           uint64             `json:"max"`
+	OOM           uint64             `json:"oom"`
+	OOMKill       uint64             `json:"oom_kill"`
+	OOMGroupKill  uint64             `json:"oom_group_kill"`
+	DeltaHigh     uint64             `json:"delta_high"`
+	DeltaMax      uint64             `json:"delta_max"`
+	DeltaOOM      uint64             `json:"delta_oom"`
+	DeltaOOMKill  uint64             `json:"delta_oom_kill"`
 }
 
 // MemoryTelemetry captures instantaneous memory gauges, limits, breakdown, and cumulative memory events.
@@ -71,7 +73,7 @@ type MemoryTelemetry struct {
 	UnlimitedMax        bool               `json:"unlimited_max"`
 	HighBytes           uint64             `json:"high_bytes"`
 	UnlimitedHigh       bool               `json:"unlimited_high"`
-	LimitUtilizationPct *float64           `json:"limit_utilization_pct"` // nil if UnlimitedMax is true
+	LimitUtilizationPct *float64           `json:"limit_utilization_pct"` // nil if UnlimitedMax is true or CurrentBytes unavailable
 	AnonBytes           uint64             `json:"anon_bytes"`
 	FileBytes           uint64             `json:"file_bytes"`
 	KernelBytes         uint64             `json:"kernel_bytes"`
@@ -91,6 +93,7 @@ type IODeviceStat struct {
 	WIOS             uint64  `json:"wios"`
 	DBytes           uint64  `json:"dbytes,omitempty"`
 	DIOS             uint64  `json:"dios,omitempty"`
+	HasValidDelta    bool    `json:"has_valid_delta"`
 	ReadBytesPerSec  float64 `json:"read_bytes_per_sec"`
 	WriteBytesPerSec float64 `json:"write_bytes_per_sec"`
 	ReadIOsPerSec    float64 `json:"read_ios_per_sec"`
@@ -130,6 +133,7 @@ type PSIWindow struct {
 	Avg60               float64 `json:"avg60"`                 // % over 60s
 	Avg300              float64 `json:"avg300"`                // % over 300s
 	TotalUSec           uint64  `json:"total_usec"`            // cumulative stall microseconds
+	HasValidDelta       bool    `json:"has_valid_delta"`       // true only when delta was computed against a valid prior sample
 	DeltaTotalUSec      uint64  `json:"delta_total_usec"`      // interval delta stall microseconds
 	IntervalPressurePct float64 `json:"interval_pressure_pct"` // (delta_total_usec / (interval_sec*1e6)) * 100
 }
@@ -164,6 +168,7 @@ type ResourceSample struct {
 	AttributionConfidence string          `json:"attribution_confidence,omitempty"`
 	Generation            int             `json:"generation"`
 	IsDeltaValid          bool            `json:"is_delta_valid"`
+	DeltaStatus           string          `json:"delta_status"` // "baseline", "valid", "reset", "recovered", "partial"
 	DeltaNote             string          `json:"delta_note,omitempty"`
 	SampleDurationUSec    int64           `json:"sample_duration_usec"`
 	CPU                   CPUTelemetry    `json:"cpu"`
@@ -174,13 +179,17 @@ type ResourceSample struct {
 	IOPressure            PSIMetrics      `json:"io_pressure"`
 }
 
-// SamplerAccounting tracks non-intrusive sampling metrics and overhead bounds.
+// SamplerAccounting tracks non-intrusive sampling metrics, duplicate rejections, and persistence timing bounds.
 type SamplerAccounting struct {
 	TicksExecuted        uint64 `json:"ticks_executed"`
 	SamplesCollected     uint64 `json:"samples_collected"`
 	SampleErrors         uint64 `json:"sample_errors"`
 	CounterResets        uint64 `json:"counter_resets"`
+	DuplicateCollisions  uint64 `json:"duplicate_collisions"`
 	PersistenceFailures  uint64 `json:"persistence_failures"`
+	StoppedBySampleLimit bool   `json:"stopped_by_sample_limit"`
 	LastTickDurationUSec int64  `json:"last_tick_duration_usec"`
 	AvgSampleDurationUS  int64  `json:"avg_sample_duration_usec"`
+	LastPersistWaitUSec  int64  `json:"last_persist_wait_usec"`
+	MaxPersistWaitUSec   int64  `json:"max_persist_wait_usec"`
 }

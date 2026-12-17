@@ -3,6 +3,7 @@ package resource
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -25,38 +26,48 @@ func classifyReadError(err error) (AvailabilityStatus, string) {
 	return StatusError, err.Error()
 }
 
-func parseKVUint64Lines(content string) map[string]uint64 {
+// parseKVUint64LinesStrict parses "key uint64" cgroup files strictly, rejecting malformed lines or values.
+func parseKVUint64LinesStrict(content string) (map[string]uint64, error) {
 	out := make(map[string]uint64)
-	for _, line := range strings.Split(content, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
 		}
-		if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-			out[fields[0]] = v
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("malformed key-value line %q", line)
 		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid integer value for %q (%q): %w", fields[0], fields[1], err)
+		}
+		out[fields[0]] = v
 	}
-	return out
+	return out, nil
 }
 
-// ParseCPUStat parses /sys/fs/cgroup/.../cpu.stat content cleanly.
+// ParseCPUStat parses /sys/fs/cgroup/.../cpu.stat strictly, rejecting corrupted values and requiring usage_usec.
 func ParseCPUStat(content string) (usage, user, system, nice, nrPeriods, nrThrottled, throttledUSec uint64, err error) {
-	kv := parseKVUint64Lines(content)
+	kv, err := parseKVUint64LinesStrict(content)
+	if err != nil {
+		return 0, 0, 0, 0, 0, 0, 0, fmt.Errorf("cpu.stat parse failure: %w", err)
+	}
 	if _, ok := kv["usage_usec"]; !ok {
-		return 0, 0, 0, 0, 0, 0, 0, fmt.Errorf("cpu.stat missing usage_usec")
+		return 0, 0, 0, 0, 0, 0, 0, fmt.Errorf("cpu.stat missing required usage_usec")
 	}
 	return kv["usage_usec"], kv["user_usec"], kv["system_usec"], kv["nice_usec"],
 		kv["nr_periods"], kv["nr_throttled"], kv["throttled_usec"], nil
 }
 
-// ParseCPUMax parses "max 100000" or "10000 100000" from cpu.max.
+// ParseCPUMax parses "max 100000" or "10000 100000" from cpu.max strictly.
 func ParseCPUMax(content string) (quotaUSec int64, periodUSec uint64, unlimited bool, err error) {
 	fields := strings.Fields(strings.TrimSpace(content))
-	if len(fields) < 1 {
-		return 0, 0, false, fmt.Errorf("empty cpu.max")
+	if len(fields) < 1 || len(fields) > 2 {
+		return 0, 0, false, fmt.Errorf("malformed cpu.max %q", strings.TrimSpace(content))
 	}
 	period := uint64(100000)
-	if len(fields) >= 2 {
+	if len(fields) == 2 {
 		p, pErr := strconv.ParseUint(fields[1], 10, 64)
 		if pErr != nil || p == 0 {
 			return 0, 0, false, fmt.Errorf("invalid cpu.max period %q", fields[1])
@@ -73,7 +84,7 @@ func ParseCPUMax(content string) (quotaUSec int64, periodUSec uint64, unlimited 
 	return q, period, false, nil
 }
 
-// ParseSingleUint64OrMax parses memory.max, memory.high, memory.current, or cpu.weight.
+// ParseSingleUint64OrMax parses memory.max, memory.high, memory.current, or cpu.weight strictly.
 func ParseSingleUint64OrMax(content string) (val uint64, isMax bool, err error) {
 	s := strings.TrimSpace(content)
 	if s == "" {
@@ -89,27 +100,48 @@ func ParseSingleUint64OrMax(content string) (val uint64, isMax bool, err error) 
 	return v, false, nil
 }
 
-// ParseIOStat parses cgroup v2 io.stat lines (`major:minor k=v ...`).
+func validDeviceID(dev string) bool {
+	parts := strings.Split(dev, ":")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(p, 10, 32); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseIOStat parses cgroup v2 io.stat lines strictly (`major:minor k=v ...`).
+// Empty io.stat cleanly represents an active container that has issued zero block I/O operations yet.
 func ParseIOStat(content string) ([]IODeviceStat, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return nil, nil
 	}
 	var out []IODeviceStat
-	for _, line := range strings.Split(trimmed, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !validDeviceID(fields[0]) {
+			return nil, fmt.Errorf("malformed io.stat line %q", line)
 		}
 		st := IODeviceStat{Device: fields[0]}
 		for _, tok := range fields[1:] {
 			parts := strings.SplitN(tok, "=", 2)
-			if len(parts) != 2 {
-				continue
+			if len(parts) != 2 || parts[0] == "" {
+				return nil, fmt.Errorf("malformed io.stat token %q on device %s", tok, fields[0])
 			}
 			v, err := strconv.ParseUint(parts[1], 10, 64)
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("invalid io.stat integer for %s.%s (%q): %w", fields[0], parts[0], parts[1], err)
 			}
 			switch parts[0] {
 			case "rbytes":
@@ -131,23 +163,27 @@ func ParseIOStat(content string) ([]IODeviceStat, error) {
 	return out, nil
 }
 
-// ParseIOMax parses cgroup v2 io.max lines (`major:minor rbps=... wbps=...`).
+// ParseIOMax parses cgroup v2 io.max lines strictly (`major:minor rbps=... wbps=...`).
 func ParseIOMax(content string) ([]IODeviceLimit, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return nil, nil
 	}
 	var out []IODeviceLimit
-	for _, line := range strings.Split(trimmed, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !validDeviceID(fields[0]) {
+			return nil, fmt.Errorf("malformed io.max line %q", line)
 		}
 		lim := IODeviceLimit{Device: fields[0]}
 		for _, tok := range fields[1:] {
 			parts := strings.SplitN(tok, "=", 2)
-			if len(parts) != 2 {
-				continue
+			if len(parts) != 2 || parts[0] == "" {
+				return nil, fmt.Errorf("malformed io.max token %q on device %s", tok, fields[0])
 			}
 			valStr := parts[1]
 			isMax := (valStr == "max")
@@ -155,7 +191,7 @@ func ParseIOMax(content string) ([]IODeviceLimit, error) {
 			if !isMax {
 				parsed, err := strconv.ParseUint(valStr, 10, 64)
 				if err != nil {
-					continue
+					return nil, fmt.Errorf("invalid io.max integer %q: %w", tok, err)
 				}
 				val = parsed
 			}
@@ -177,9 +213,20 @@ func ParseIOMax(content string) ([]IODeviceLimit, error) {
 	return out, nil
 }
 
-// ParsePSI parses Linux PSI files (cpu.pressure, memory.pressure, io.pressure).
-// Valid zero pressure ("avg10=0.00 ... total=0") returns StatusAvailable cleanly.
-// Unsupported / missing lines return StatusUnsupported without fabricating numbers.
+func parseNonNegativeFiniteFloat(s string) (float64, error) {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, fmt.Errorf("non-finite or negative PSI average %q", s)
+	}
+	return v, nil
+}
+
+// ParsePSI parses Linux PSI files (cpu.pressure, memory.pressure, io.pressure) strictly.
+// Rejects non-finite, negative, or unparseable numbers, and requires all standard PSI fields per line.
+// Empty content returns StatusUnsupported without fabricating zero values.
 func ParsePSI(content string) (PSIMetrics, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
@@ -187,31 +234,61 @@ func ParsePSI(content string) (PSIMetrics, error) {
 	}
 	res := PSIMetrics{Status: StatusAvailable}
 	parsedAny := false
-	for _, line := range strings.Split(trimmed, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	for _, rawLine := range strings.Split(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
 			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return PSIMetrics{Status: StatusError, ErrorNote: "incomplete PSI line: " + line}, fmt.Errorf("incomplete PSI line %q", line)
 		}
 		kind := fields[0]
 		if kind != "some" && kind != "full" {
-			continue
+			return PSIMetrics{Status: StatusError, ErrorNote: "unknown PSI record type: " + kind}, fmt.Errorf("unknown PSI record type %q", kind)
 		}
 		win := &PSIWindow{}
+		var seenAvg10, seenAvg60, seenAvg300, seenTotal bool
 		for _, tok := range fields[1:] {
 			parts := strings.SplitN(tok, "=", 2)
 			if len(parts) != 2 {
-				continue
+				return PSIMetrics{Status: StatusError, ErrorNote: "malformed PSI field: " + tok}, fmt.Errorf("malformed PSI token %q", tok)
 			}
 			switch parts[0] {
 			case "avg10":
-				win.Avg10, _ = strconv.ParseFloat(parts[1], 64)
+				v, err := parseNonNegativeFiniteFloat(parts[1])
+				if err != nil {
+					return PSIMetrics{Status: StatusError, ErrorNote: err.Error()}, err
+				}
+				win.Avg10 = v
+				seenAvg10 = true
 			case "avg60":
-				win.Avg60, _ = strconv.ParseFloat(parts[1], 64)
+				v, err := parseNonNegativeFiniteFloat(parts[1])
+				if err != nil {
+					return PSIMetrics{Status: StatusError, ErrorNote: err.Error()}, err
+				}
+				win.Avg60 = v
+				seenAvg60 = true
 			case "avg300":
-				win.Avg300, _ = strconv.ParseFloat(parts[1], 64)
+				v, err := parseNonNegativeFiniteFloat(parts[1])
+				if err != nil {
+					return PSIMetrics{Status: StatusError, ErrorNote: err.Error()}, err
+				}
+				win.Avg300 = v
+				seenAvg300 = true
 			case "total":
-				win.TotalUSec, _ = strconv.ParseUint(parts[1], 10, 64)
+				v, err := strconv.ParseUint(parts[1], 10, 64)
+				if err != nil {
+					return PSIMetrics{Status: StatusError, ErrorNote: "invalid PSI total: " + err.Error()}, err
+				}
+				win.TotalUSec = v
+				seenTotal = true
+			default:
+				return PSIMetrics{Status: StatusError, ErrorNote: "unexpected PSI key: " + parts[0]}, fmt.Errorf("unexpected PSI key %q", parts[0])
 			}
+		}
+		if !seenAvg10 || !seenAvg60 || !seenAvg300 || !seenTotal {
+			return PSIMetrics{Status: StatusError, ErrorNote: "missing required avg/total PSI keys"}, fmt.Errorf("missing required PSI keys in %q", line)
 		}
 		parsedAny = true
 		if kind == "some" {

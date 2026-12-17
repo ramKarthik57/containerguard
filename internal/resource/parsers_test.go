@@ -77,3 +77,32 @@ func TestParsePSIDistinguishesZeroFromUnsupported(t *testing.T) {
 		t.Fatalf("empty pressure file must be StatusUnsupported with nil windows, got %+v err=%v", unsup, err)
 	}
 }
+
+func TestParseMalformedAndNonFiniteInputsRejected(t *testing.T) {
+	if _, _, _, _, _, _, _, err := ParseCPUStat("usage_usec 100\nnr_throttled notanumber\n"); err == nil {
+		t.Fatalf("expected ParseCPUStat to reject malformed integer value")
+	}
+	if _, _, _, err := ParseCPUMax("10000 0\n"); err == nil {
+		t.Fatalf("expected ParseCPUMax to reject zero period")
+	}
+	if _, err := ParseIOStat("baddev wbytes=100\n"); err == nil {
+		t.Fatalf("expected ParseIOStat to reject invalid device identifier")
+	}
+	if _, err := ParseIOStat("8:48 wbytes=abc\n"); err == nil {
+		t.Fatalf("expected ParseIOStat to reject non-numeric io.stat counter")
+	}
+	if _, err := ParseIOMax("8:48 rbps=bad\n"); err == nil {
+		t.Fatalf("expected ParseIOMax to reject non-numeric io.max limit")
+	}
+	for _, badPSI := range []string{
+		"some avg10=NaN avg60=0.00 avg300=0.00 total=0\n",
+		"some avg10=+Inf avg60=0.00 avg300=0.00 total=0\n",
+		"some avg10=-1.00 avg60=0.00 avg300=0.00 total=0\n",
+		"some avg10=0.00 avg60=0.00 total=0\n",
+		"some avg10=0.00 avg60=0.00 avg300=0.00 total=notint\n",
+	} {
+		if _, err := ParsePSI(badPSI); err == nil {
+			t.Fatalf("expected ParsePSI to reject malformed/non-finite input %q", badPSI)
+		}
+	}
+}

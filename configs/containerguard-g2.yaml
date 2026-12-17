@@ -39,6 +39,8 @@ resource:
   enabled: true
   interval: 1s
   cgroup_root: "/sys/fs/cgroup"
+  max_samples: 10000
+  max_duration: 30m
 
 export:
   jsonl:

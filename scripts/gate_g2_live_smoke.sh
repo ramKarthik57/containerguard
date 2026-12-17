@@ -26,6 +26,11 @@ find_cgroup_for_cid() {
   find /sys/fs/cgroup -name "cri-containerd-${cid}.scope" -print -quit 2>/dev/null || true
 }
 
+find_cgroup_for_docker() {
+  local cid="$1"
+  find /sys/fs/cgroup \( -name "docker-${cid}.scope" -o -name "${cid}" \) -print -quit 2>/dev/null || true
+}
+
 snap_raw_cgroup() {
   local label="$1" cgdir="$2" outfile="$3"
   local ts
@@ -181,12 +186,15 @@ CID_IDLE=$(kubectl get pod -n cg-tenant-alpha g2-idle-pod -o jsonpath='{.status.
 CID_CPU=$(kubectl get pod -n cg-tenant-alpha g2-cpu-pod -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's|containerd://||')
 CID_MEM=$(kubectl get pod -n cg-tenant-beta g2-mem-pod -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's|containerd://||')
 CID_IO=$(kubectl get pod -n cg-tenant-beta g2-io-pod -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's|containerd://||')
+CID_DOCKER=$(docker inspect -f '{{.Id}}' cg-test-a)
 
 CG_IDLE=$(find_cgroup_for_cid "$CID_IDLE")
 CG_CPU=$(find_cgroup_for_cid "$CID_CPU")
 CG_MEM=$(find_cgroup_for_cid "$CID_MEM")
 CG_IO=$(find_cgroup_for_cid "$CID_IO")
+CG_DOCKER=$(find_cgroup_for_docker "$CID_DOCKER")
 RAW_GT="$OUT_DIR/raw_cgroup_ground_truth.txt"
+echo "CGROUP_PATHS: idle=$CG_IDLE cpu=$CG_CPU mem=$CG_MEM io=$CG_IO docker=$CG_DOCKER" > "$OUT_DIR/cgroup_paths.txt"
 
 echo "[3/7] Starting ContainerGuard unified collector + 1s Gate G2 resource & PSI sampler..."
 DAEMON_LOG="$OUT_DIR/daemon.log"
@@ -217,16 +225,24 @@ sleep 2.5
 
 echo "[4/7] Running bounded Idle, CPU-throttled, Memory (non-OOM), I/O, and container-restart workloads..."
 
-# A. Idle baseline
+# A. Idle baseline + Independent Docker cg-test-a reference baseline
+snap_raw_cgroup "docker_t0" "$CG_DOCKER" "$RAW_GT"
 snap_raw_cgroup "idle_t0" "$CG_IDLE" "$RAW_GT"
 sleep 2.2
 snap_raw_cgroup "idle_t1" "$CG_IDLE" "$RAW_GT"
+snap_raw_cgroup "docker_t1" "$CG_DOCKER" "$RAW_GT"
 
-# B. Bounded 3.2s CPU spin (200m limit -> ~0.20 cores + real nr_throttled + CPU PSI)
+# B. Bounded 5s steady-state CPU spin (200m limit) with BOTH full window & aligned steady-state window [cpu_t0, cpu_t1]
+snap_raw_cgroup "cpu_full_t0" "$CG_CPU" "$RAW_GT"
+kubectl exec -n cg-tenant-alpha g2-cpu-pod -- /bin/sh -c "timeout 5 yes > /dev/null 2>&1 || true" &
+CPU_EXEC_PID=$!
+sleep 0.9
 snap_raw_cgroup "cpu_t0" "$CG_CPU" "$RAW_GT"
-kubectl exec -n cg-tenant-alpha g2-cpu-pod -- /bin/sh -c "timeout 3 yes > /dev/null 2>&1 || true"
+sleep 3.0
 snap_raw_cgroup "cpu_t1" "$CG_CPU" "$RAW_GT"
-sleep 1.2
+wait "$CPU_EXEC_PID" || true
+sleep 1.3
+snap_raw_cgroup "cpu_full_t1" "$CG_CPU" "$RAW_GT"
 
 # C. Bounded 20 MiB tmpfs memory allocation inside 64Mi limit (no OOM kill)
 snap_raw_cgroup "mem_t0" "$CG_MEM" "$RAW_GT"
@@ -235,11 +251,11 @@ snap_raw_cgroup "mem_during_20m" "$CG_MEM" "$RAW_GT"
 kubectl exec -n cg-tenant-beta g2-mem-pod -- /bin/sh -c "rm -f /dev/shm/g2_mem_20m.bin"
 sleep 1.2
 
-# D. Bounded 6 MiB fsync I/O burst
+# D. Bounded 6 MiB fsync I/O burst (sleep 1.5s after so sampler flushes final io.stat counters)
 snap_raw_cgroup "io_t0" "$CG_IO" "$RAW_GT"
 kubectl exec -n cg-tenant-beta g2-io-pod -- /bin/sh -c "dd if=/dev/zero of=/tmp/g2_io_burst.bin bs=256k count=24 conv=fsync >/dev/null 2>&1 && sync && rm -f /tmp/g2_io_burst.bin"
-snap_raw_cgroup "io_t1" "$CG_IO" "$RAW_GT"
 sleep 1.5
+snap_raw_cgroup "io_t1" "$CG_IO" "$RAW_GT"
 
 # E. Trigger clean container restart on g2-idle-pod to verify instance reset & non-negative deltas
 docker exec containerguard-g1-control-plane crictl stop "$CID_IDLE" >/dev/null
@@ -274,17 +290,43 @@ sqlite3 "$DB" "PRAGMA integrity_check;" > "$OUT_DIR/sqlite_verification.txt"
   sqlite3 -header -column "$DB" "SELECT sequence, substr(container_id,1,12) AS cid12, cgroup_id, generation, is_delta_valid, timestamp FROM resource_samples WHERE pod_name='g2-idle-pod' ORDER BY sequence;"
 } >> "$OUT_DIR/sqlite_verification.txt"
 
-python3 - "$OUT_DIR" "$DB" "$CID_IDLE" "$CID_CPU" "$CID_MEM" "$CID_IO" <<'PY' > "$OUT_DIR/ground_truth_comparison.txt"
-import json, re, sqlite3, sys
+python3 - "$OUT_DIR" "$DB" "$CID_IDLE" "$CID_CPU" "$CID_MEM" "$CID_IO" "$CID_DOCKER" <<'PY' > "$OUT_DIR/ground_truth_comparison.txt"
+import datetime, json, re, sqlite3, sys
 
-out_dir, db_path, cid_idle, cid_cpu, cid_mem, cid_io = sys.argv[1:]
+out_dir, db_path, cid_idle, cid_cpu, cid_mem, cid_io, cid_docker = sys.argv[1:]
 raw_txt = open(f"{out_dir}/raw_cgroup_ground_truth.txt").read()
 samples = [json.loads(l) for l in open(f"{out_dir}/resource_samples.jsonl") if l.strip()]
+events = [json.loads(l) for l in open(f"{out_dir}/exec_paths_events.jsonl") if l.strip()]
+alerts = [json.loads(l) for l in open(f"{out_dir}/exec_paths_alerts.jsonl") if l.strip()]
+mits = [json.loads(l) for l in open(f"{out_dir}/exec_paths_mitigations.jsonl") if l.strip()]
 db = sqlite3.connect(db_path)
 
-db_res_cnt = db.execute("SELECT COUNT(*) FROM resource_samples").fetchone()[0]
-assert len(samples) == db_res_cnt, f"Resource parity mismatch: JSONL {len(samples)} != SQLite {db_res_cnt}"
-assert db_res_cnt > 0
+# 1. Exact record-by-record SQLite <-> JSONL reconciliation across ALL sinks
+db_res_rows = {r[0]: r for r in db.execute("SELECT sample_id, sequence, container_id, cgroup_id, is_delta_valid, raw_json FROM resource_samples").fetchall()}
+assert len(samples) == len(db_res_rows) > 0, f"Resource count mismatch JSONL={len(samples)} DB={len(db_res_rows)}"
+for s in samples:
+    row = db_res_rows.get(s["sample_id"])
+    assert row is not None, f"Missing sample_id {s['sample_id']} in SQLite"
+    assert row[1] == s["sequence"] and row[2] == s["container_id"] and row[3] == s["cgroup_id"]
+    assert bool(row[4]) == bool(s["is_delta_valid"])
+    assert json.loads(row[5]) == s, f"JSON payload mismatch on sample_id={s['sample_id']}"
+
+db_ev_cnt = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+db_al_cnt = db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+db_mt_cnt = db.execute("SELECT COUNT(*) FROM mitigations").fetchone()[0]
+assert len(events) == db_ev_cnt and len(alerts) == db_al_cnt and len(mits) == db_mt_cnt
+ev_seq = [e["raw"]["SeqNum"] for e in events]
+assert len(ev_seq) == len(set(ev_seq)), "Duplicate event sequences!"
+
+def to_epoch(ts_str):
+    # Handle Go RFC3339Nano trailing Z
+    if ts_str.endswith("Z"):
+        ts_str = ts_str[:-1] + "+00:00"
+    if "." in ts_str:
+        head, tail = ts_str.split(".", 1)
+        frac, tz = (tail.split("+", 1)[0], "+" + tail.split("+", 1)[1]) if "+" in tail else (tail.split("-", 1)[0], "-" + tail.split("-", 1)[1])
+        ts_str = f"{head}.{frac[:6].ljust(6, '0')}{tz}"
+    return datetime.datetime.fromisoformat(ts_str).timestamp()
 
 def extract_snap(label):
     m = re.search(rf"=== SNAPSHOT label={label} ts_epoch=([0-9.]+) cgdir=(\S+) ===\n(.*?)(?=\n=== SNAPSHOT|\Z)", raw_txt, re.S)
@@ -308,55 +350,75 @@ def extract_snap(label):
                 if tok.startswith("rbytes="): rb += int(tok.split("=")[1])
                 elif tok.startswith("wbytes="): wb += int(tok.split("=")[1])
         return rb, wb
-    def psi_total(text):
-        pm = re.search(r"some .* total=(\d+)", text)
-        return int(pm.group(1)) if pm else 0
+    def psi_totals(text):
+        some = re.search(r"some .* total=(\d+)", text)
+        full = re.search(r"full .* total=(\d+)", text)
+        return (int(some.group(1)) if some else 0), (int(full.group(1)) if full else 0)
     return {
         "ts": ts,
         "cpu_stat": kv(sec("cpu.stat")),
         "mem_cur": int(sec("memory.current").splitlines()[0]),
         "mem_events": kv(sec("memory.events")),
         "io_rw": io_totals(sec("io.stat")),
-        "cpu_psi_total": psi_total(sec("cpu.pressure")),
+        "cpu_psi": psi_totals(sec("cpu.pressure")),
+        "mem_psi": psi_totals(sec("memory.pressure")),
+        "io_psi": psi_totals(sec("io.pressure")),
     }
 
 idle0, idle1 = extract_snap("idle_t0"), extract_snap("idle_t1")
 cpu0, cpu1 = extract_snap("cpu_t0"), extract_snap("cpu_t1")
+cpu_f0, cpu_f1 = extract_snap("cpu_full_t0"), extract_snap("cpu_full_t1")
 mem0, mem1 = extract_snap("mem_t0"), extract_snap("mem_during_20m")
 io0, io1 = extract_snap("io_t0"), extract_snap("io_t1")
+doc0, doc1 = extract_snap("docker_t0"), extract_snap("docker_t1")
 
 ref_idle_cores = ((idle1["cpu_stat"]["usage_usec"] - idle0["cpu_stat"]["usage_usec"]) / 1e6) / (idle1["ts"] - idle0["ts"])
-ref_cpu_cores = ((cpu1["cpu_stat"]["usage_usec"] - cpu0["cpu_stat"]["usage_usec"]) / 1e6) / (cpu1["ts"] - cpu0["ts"])
-ref_cpu_throt_delta = cpu1["cpu_stat"]["nr_throttled"] - cpu0["cpu_stat"]["nr_throttled"]
+ref_cpu_aligned_cores = ((cpu1["cpu_stat"]["usage_usec"] - cpu0["cpu_stat"]["usage_usec"]) / 1e6) / (cpu1["ts"] - cpu0["ts"])
+ref_cpu_throt_delta = cpu_f1["cpu_stat"]["nr_throttled"] - cpu_f0["cpu_stat"]["nr_throttled"]
+ref_cpu_psi_some_delta = cpu_f1["cpu_psi"][0] - cpu_f0["cpu_psi"][0]
 ref_io_wbytes_delta = io1["io_rw"][1] - io0["io_rw"][1]
+ref_io_psi_some_delta = io1["io_psi"][0] - io0["io_psi"][0]
+ref_doc_cores = ((doc1["cpu_stat"]["usage_usec"] - doc0["cpu_stat"]["usage_usec"]) / 1e6) / (doc1["ts"] - doc0["ts"])
 
 obs_idle = [s for s in samples if s["container_id"] == cid_idle and s["is_delta_valid"]]
 obs_cpu = [s for s in samples if s["container_id"] == cid_cpu and s["is_delta_valid"]]
+obs_cpu_aligned = [s for s in obs_cpu if (cpu0["ts"] + 0.4) <= to_epoch(s["timestamp"]) <= (cpu1["ts"] + 0.4)]
 obs_mem = [s for s in samples if s["container_id"] == cid_mem]
 obs_io = [s for s in samples if s["container_id"] == cid_io and s["is_delta_valid"]]
-obs_docker = [s for s in samples if s["container_name"] == "cg-test-a" and s["is_delta_valid"]]
+obs_docker = [s for s in samples if s["container_id"] == cid_docker and s["is_delta_valid"]]
+obs_docker_aligned = [s for s in obs_docker if (doc0["ts"] + 0.4) <= to_epoch(s["timestamp"]) <= (doc1["ts"] + 0.4)]
 
+aligned_cpu_mean = sum(s["cpu"]["cores_consumed"] for s in obs_cpu_aligned) / len(obs_cpu_aligned)
 peak_cpu_obs = max(s["cpu"]["cores_consumed"] for s in obs_cpu)
 max_quota_obs = max((s["cpu"]["quota_utilization_pct"] or 0.0) for s in obs_cpu)
-max_throt_obs = max(s["cpu"]["nr_throttled"] for s in obs_cpu) - min(s["cpu"]["nr_throttled"] for s in obs_cpu)
+obs_throt_delta = max(s["cpu"]["nr_throttled"] for s in obs_cpu) - min(s["cpu"]["nr_throttled"] for s in obs_cpu)
+obs_cpu_psi_delta = max(s["cpu_pressure"]["some"]["total_usec"] for s in obs_cpu) - min(s["cpu_pressure"]["some"]["total_usec"] for s in obs_cpu)
 min_mem_obs = min(s["memory"]["current_bytes"] for s in obs_mem)
 peak_mem_obs = max(s["memory"]["current_bytes"] for s in obs_mem)
+settled_mem_sample = min(obs_mem, key=lambda s: abs(to_epoch(s["timestamp"]) - (mem1["ts"] - 0.5)))
+settled_mem_obs = settled_mem_sample["memory"]["current_bytes"]
 tot_io_w_delta_obs = max(s["io"]["total_write_bytes"] for s in obs_io) - min(s["io"]["total_write_bytes"] for s in obs_io)
 max_io_wbps_obs = max(s["io"]["write_bytes_per_sec"] for s in obs_io)
+obs_io_psi_delta = max(s["io_pressure"]["some"]["total_usec"] for s in obs_io) - min(s["io_pressure"]["some"]["total_usec"] for s in obs_io)
+doc_mean_cores = sum(s["cpu"]["cores_consumed"] for s in obs_docker_aligned) / len(obs_docker_aligned) if obs_docker_aligned else 0.0
 
-print(f"PARITY: JSONL {len(samples)} == SQLite {db_res_cnt}")
+print(f"PARITY_ALL_SINKS: resource_samples JSONL={len(samples)}==SQLite={len(db_res_rows)} (100% payload matched), events={len(events)}=={db_ev_cnt}, alerts={len(alerts)}=={db_al_cnt}, mitigations={len(mits)}=={db_mt_cnt}")
 print(f"IDLE_REF_CORES={ref_idle_cores:.6f} | OBS_AVG_IDLE_CORES={sum(s['cpu']['cores_consumed'] for s in obs_idle)/len(obs_idle):.6f}")
-print(f"CPU_REF_WINDOW_CORES={ref_cpu_cores:.4f} (200m quota limit=0.2000) | OBS_PEAK_CORES={peak_cpu_obs:.4f} | OBS_MAX_QUOTA_PCT={max_quota_obs:.2f}% | REF_THROT_DELTA={ref_cpu_throt_delta} OBS_THROT_DELTA={max_throt_obs}")
-print(f"MEM_RAW_IDLE={mem0['mem_cur']} ({mem0['mem_cur']/1048576:.2f}MiB) -> RAW_20M={mem1['mem_cur']} ({mem1['mem_cur']/1048576:.2f}MiB) | OBS_MIN={min_mem_obs} -> OBS_PEAK={peak_mem_obs} ({peak_mem_obs/1048576:.2f}MiB) | OOM_KILLS={max(s['memory']['events']['oom_kill'] for s in obs_mem)}")
-print(f"IO_RAW_WRITE_DELTA={ref_io_wbytes_delta}B | OBS_WRITE_DELTA={tot_io_w_delta_obs}B | OBS_PEAK_WRITE_BPS={max_io_wbps_obs:.1f}")
-print(f"DOCKER_BASELINE_UNLIMITED: samples={len(obs_docker)}, unlimited_quota={all(s['cpu']['unlimited_quota'] for s in obs_docker)}, unlimited_mem={all(s['memory']['unlimited_max'] for s in obs_docker)}")
+print(f"CPU_ALIGNED_WINDOW: ref={ref_cpu_aligned_cores:.4f} cores | obs_mean({len(obs_cpu_aligned)} samples)={aligned_cpu_mean:.4f} cores | diff={abs(aligned_cpu_mean-ref_cpu_aligned_cores):.4f} | obs_peak={peak_cpu_obs:.4f} | max_quota={max_quota_obs:.2f}%")
+print(f"CPU_THROTTLING_EXACT: ref_delta={ref_cpu_throt_delta} | obs_delta={obs_throt_delta}")
+print(f"CPU_PSI_SOME_TOTAL_USEC: ref_delta={ref_cpu_psi_some_delta} | obs_delta={obs_cpu_psi_delta} (cpu_psi_status={obs_cpu[-1]['cpu_pressure']['status']})")
+print(f"MEM_NON_OOM: raw_idle={mem0['mem_cur']} ({mem0['mem_cur']/1048576:.2f}MiB) -> raw_settled_20m={mem1['mem_cur']} ({mem1['mem_cur']/1048576:.2f}MiB) | obs_settled={settled_mem_obs} ({settled_mem_obs/1048576:.2f}MiB, diff={abs(settled_mem_obs-mem1['mem_cur'])}B) | obs_peak={peak_mem_obs} ({peak_mem_obs/1048576:.2f}MiB) | oom_kill={max(s['memory']['events']['oom_kill'] for s in obs_mem)} | mem_psi_status={obs_mem[-1]['memory_pressure']['status']} (raw_mem_psi_delta={mem1['mem_psi'][0]-mem0['mem_psi'][0]})")
+print(f"IO_WRITE_EXACT: ref_delta={ref_io_wbytes_delta}B | obs_delta={tot_io_w_delta_obs}B | obs_peak_wbps={max_io_wbps_obs:.1f} | io_psi_some_ref_delta={ref_io_psi_some_delta}us | obs_delta={obs_io_psi_delta}us (io_psi_status={obs_io[-1]['io_pressure']['status']})")
+print(f"DOCKER_BASELINE_CG_TEST_A: cid={cid_docker[:12]} samples={len(obs_docker)} ref_cores={ref_doc_cores:.6f} obs_mean_cores={doc_mean_cores:.6f} raw_mem={doc1['mem_cur']}B obs_mem={obs_docker[-1]['memory']['current_bytes']}B unlimited_quota={all(s['cpu']['unlimited_quota'] for s in obs_docker)} unlimited_mem={all(s['memory']['unlimited_max'] for s in obs_docker)}")
 
-assert abs(ref_cpu_cores - 0.20) <= 0.05, f"CPU burst reference {ref_cpu_cores} not near 0.20 quota"
-assert abs(peak_cpu_obs - 0.20) <= 0.05, f"Observed peak cores {peak_cpu_obs} not near 0.20 quota"
-assert max_throt_obs > 0 and ref_cpu_throt_delta > 0, "Expected throttling counts on 200m CPU-limited container"
-assert (peak_mem_obs - min_mem_obs) >= 15 * 1024 * 1024, f"Expected >=15MiB observed memory increase, got {peak_mem_obs - min_mem_obs}"
-assert tot_io_w_delta_obs >= 5 * 1024 * 1024 and max_io_wbps_obs > 0, "Expected >=5MiB I/O write burst observed"
+assert abs(ref_cpu_aligned_cores - 0.20) <= 0.03, f"CPU aligned ref {ref_cpu_aligned_cores} off 0.20"
+assert abs(aligned_cpu_mean - ref_cpu_aligned_cores) <= 0.03, f"Aligned obs mean {aligned_cpu_mean} vs ref {ref_cpu_aligned_cores} outside +-0.03 tolerance"
+assert obs_throt_delta == ref_cpu_throt_delta and ref_cpu_throt_delta > 0, f"Expected exact throttling agreement: obs={obs_throt_delta} ref={ref_cpu_throt_delta}"
+assert tot_io_w_delta_obs == ref_io_wbytes_delta and ref_io_wbytes_delta >= 5 * 1024 * 1024, f"Expected exact I/O write byte agreement: obs={tot_io_w_delta_obs} ref={ref_io_wbytes_delta}"
+assert abs(settled_mem_obs - mem1["mem_cur"]) <= 512 * 1024, f"Settled memory {settled_mem_obs} vs raw {mem1['mem_cur']} outside 512 KiB tolerance"
+assert (peak_mem_obs - min_mem_obs) >= 19 * 1024 * 1024, f"Expected >=19MiB memory increase, got {peak_mem_obs - min_mem_obs}"
 assert all(s["memory"]["events"]["oom_kill"] == 0 for s in obs_mem), "Unexpected OOM kill!"
+assert len(obs_docker) >= 3 and all(s["cpu"]["unlimited_quota"] for s in obs_docker), "Expected Docker baseline cg-test-a unlimited quota"
 
 # Verify g2-idle-pod saw both old cid_idle and new post-restart cid cleanly without negative deltas
 idle_all = [s for s in samples if s.get("pod_name") == "g2-idle-pod"]
@@ -365,7 +427,8 @@ assert len(unique_cids) >= 2, f"Expected container restart transition on g2-idle
 new_cids = [c for c in unique_cids if c != cid_idle]
 first_new = min((s for s in idle_all if s["container_id"] == new_cids[0]), key=lambda x: x["sequence"])
 assert first_new["is_delta_valid"] is False, "First sample after container restart MUST have is_delta_valid=False"
-print(f"RESTART_TRANSITION_VERIFIED: old_cid={cid_idle[:12]} -> new_cid={new_cids[0][:12]}, first_new_delta_valid={first_new['is_delta_valid']}")
+assert first_new["delta_status"] == "baseline", f"Expected delta_status=baseline, got {first_new['delta_status']}"
+print(f"RESTART_TRANSITION_VERIFIED: old_cid={cid_idle[:12]} -> new_cid={new_cids[0][:12]}, first_new_delta_valid={first_new['is_delta_valid']} delta_status={first_new['delta_status']}")
 PY
 
 # Clean up disposable Gate G2 workload pods cleanly (keeping cluster & cg-test-a/b intact)
@@ -381,7 +444,9 @@ for _ in $(seq 1 20); do
 done
 {
   echo "=== /api/resources?tenant=alpha-corp ==="
-  curl -sf "http://127.0.0.1:18082/api/resources?tenant=alpha-corp&limit=5" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("available=",d["available"],"count=",d["count"],"tenants=",d["tenants"],"pods=",d["pods"])'
+  curl -sf "http://127.0.0.1:18082/api/resources?tenant=alpha-corp&limit=5" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("available=",d["available"],"count=",d["count"],"all_stale=",d.get("all_stale"),"containers=",len(d.get("containers",[])),"tenants=",d["tenants"],"pods=",d["pods"])'
+  echo "=== /api/resources?container_id=${CID_CPU} ==="
+  curl -sf "http://127.0.0.1:18082/api/resources?container_id=${CID_CPU}&limit=3" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("count=",d["count"],"all_stale=",d.get("all_stale"),"first_age=",d["samples"][0].get("age_seconds") if d["samples"] else None,"first_status=",d["samples"][0].get("delta_status") if d["samples"] else None)'
   echo "=== /api/query?preset=resources ==="
   curl -sf "http://127.0.0.1:18082/api/query?preset=resources&limit=6"
   echo ""

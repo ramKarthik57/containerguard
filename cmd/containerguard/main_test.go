@@ -3,12 +3,14 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/lineage"
 	"cg-smoke-test/internal/mitigation"
+	"cg-smoke-test/internal/policy"
 )
 
 func TestStartupAuditLockPersistsAcrossReload(t *testing.T) {
@@ -164,5 +166,35 @@ func TestLoadPolicyRejectsInvalidModeAndInvalidFile(t *testing.T) {
 	_ = os.WriteFile(badCfg, []byte("mitigation:\n  mode: enforce\n"), 0644)
 	if _, _, _, err := loadAndValidatePolicy(badCfg, "", "", "", "", 16384, 2*time.Second); err == nil {
 		t.Errorf("expected invalid config file (enforce without allowlist) to fail")
+	}
+}
+
+func TestPrepareExclusiveResourcePathsGuardsHistoricalEvidence(t *testing.T) {
+	tmp := t.TempDir()
+	basePolicy := policy.DefaultConfig()
+	existingDB := filepath.Join(tmp, "existing.db")
+	_ = os.WriteFile(existingDB, []byte("old"), 0644)
+	basePolicy.Export.SQLite.Path = existingDB
+
+	// 1. Direct invocation refusing pre-existing SQLite database without -run-dir
+	if _, err := prepareExclusiveResourcePaths(basePolicy, true, time.Second, "g2_test_1", "", filepath.Join(tmp, "res.jsonl"), ""); err == nil {
+		t.Fatalf("expected prepareExclusiveResourcePaths to refuse pre-existing SQLite DB")
+	}
+
+	// 2. Exclusive -run-dir creates brand-new isolated paths and rejects second reuse of same run_id
+	cfg2 := policy.DefaultConfig()
+	runsBase := filepath.Join(tmp, "runs")
+	enabled, err := prepareExclusiveResourcePaths(cfg2, true, time.Second, "g2_excl_1", runsBase, "", "")
+	if err != nil || !enabled {
+		t.Fatalf("expected exclusive -run-dir setup to succeed, got enabled=%v err=%v", enabled, err)
+	}
+	if !strings.Contains(cfg2.Export.SQLite.Path, "g2_excl_1") || !strings.Contains(cfg2.Export.JSONL.ResourcesLog, "g2_excl_1") {
+		t.Fatalf("expected run-scoped DB and JSONL paths, got sqlite=%s res=%s", cfg2.Export.SQLite.Path, cfg2.Export.JSONL.ResourcesLog)
+	}
+	if _, err := prepareExclusiveResourcePaths(policy.DefaultConfig(), true, time.Second, "g2_excl_1", runsBase, "", ""); err == nil {
+		t.Fatalf("expected second run reusing g2_excl_1 in same -run-dir to fail closed")
+	}
+	if _, err := prepareExclusiveResourcePaths(policy.DefaultConfig(), true, 50*time.Millisecond, "g2_bad_int", runsBase, "", ""); err == nil {
+		t.Fatalf("expected out-of-bounds resource interval (50ms) to fail validation")
 	}
 }

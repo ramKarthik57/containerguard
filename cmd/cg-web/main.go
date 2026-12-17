@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,14 +34,15 @@ const (
 
 // Config holds runtime settings for the cg-web server.
 type Config struct {
-	BindAddr       string
-	Port           int
-	EnableControls bool
-	AdminToken     string
-	MetricsURL     string
-	DBPath         string
-	ConfigPath     string
-	RootDir        string
+	BindAddr         string
+	Port             int
+	EnableControls   bool
+	AdminToken       string
+	MetricsURL       string
+	DBPath           string
+	ConfigPath       string
+	RootDir          string
+	ResourceInterval time.Duration
 }
 
 type Server struct {
@@ -971,10 +973,14 @@ func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.db == nil || !s.hasResourceTable {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"available": false,
-			"samples":   []interface{}{},
-			"tenants":   []string{},
-			"pods":      []string{},
+			"available":               false,
+			"configured_interval_sec": 1.0,
+			"stale_threshold_sec":     5.0,
+			"all_stale":               true,
+			"samples":                 []interface{}{},
+			"tenants":                 []string{},
+			"pods":                    []string{},
+			"containers":              []interface{}{},
 		})
 		return
 	}
@@ -1024,27 +1030,78 @@ func (s *Server) handleResources(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	var samples []json.RawMessage
+	cfgInterval := s.cfg.ResourceInterval.Seconds()
+	if cfgInterval <= 0 {
+		cfgInterval = 1.0
+	}
+	staleThreshold := math.Max(3.0*cfgInterval, 5.0)
+	now := time.Now().UTC()
+
+	samples := make([]map[string]interface{}, 0)
+	allStale := true
 	for rows.Next() {
 		var raw string
 		if scanErr := rows.Scan(&raw); scanErr == nil && len(raw) > 0 {
-			samples = append(samples, json.RawMessage(raw))
+			var obj map[string]interface{}
+			if jsonErr := json.Unmarshal([]byte(raw), &obj); jsonErr != nil {
+				continue
+			}
+			ageSec := 0.0
+			stale := true
+			if tsStr, ok := obj["timestamp"].(string); ok {
+				if parsedTS, tOK := parseRFC3339Time(tsStr); tOK {
+					ageSec = math.Max(0, now.Sub(parsedTS).Seconds())
+					sampleThresh := staleThreshold
+					if iv, ok := obj["interval_seconds"].(float64); ok && iv > 0 {
+						sampleThresh = math.Max(sampleThresh, 3.0*iv)
+					}
+					stale = ageSec > sampleThresh
+				}
+			}
+			obj["age_seconds"] = math.Round(ageSec*100) / 100
+			obj["is_stale"] = stale
+			if !stale {
+				allStale = false
+			}
+			samples = append(samples, obj)
 		}
 	}
-	if samples == nil {
-		samples = []json.RawMessage{}
+	if len(samples) == 0 {
+		allStale = true
 	}
 
 	tenants := s.distinctResourceColumn("tenant")
 	pods := s.distinctResourceColumn("pod_name")
+	containers := s.distinctResourceContainers()
 
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"available": true,
-		"count":     len(samples),
-		"samples":   samples,
-		"tenants":   tenants,
-		"pods":      pods,
+		"available":               true,
+		"server_time_utc":         now.Format(time.RFC3339Nano),
+		"configured_interval_sec": cfgInterval,
+		"stale_threshold_sec":     staleThreshold,
+		"all_stale":               allStale,
+		"count":                   len(samples),
+		"samples":                 samples,
+		"tenants":                 tenants,
+		"pods":                    pods,
+		"containers":              containers,
 	})
+}
+
+func (s *Server) distinctResourceContainers() []map[string]string {
+	rows, err := s.db.Query("SELECT DISTINCT container_id, COALESCE(NULLIF(container_name,''), container_id) AS cname FROM resource_samples ORDER BY cname ASC")
+	if err != nil {
+		return []map[string]string{}
+	}
+	defer rows.Close()
+	out := []map[string]string{}
+	for rows.Next() {
+		var cid, cname string
+		if err := rows.Scan(&cid, &cname); err == nil && cid != "" {
+			out = append(out, map[string]string{"id": cid, "label": cname})
+		}
+	}
+	return out
 }
 
 func (s *Server) distinctResourceColumn(col string) []string {

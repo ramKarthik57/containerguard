@@ -394,11 +394,33 @@ func TestWebResourceTelemetryAndFilters(t *testing.T) {
 	defer srv.db.Close()
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/resources?tenant=alpha-corp&pod=alpha-cpu-pod", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/resources?tenant=alpha-corp&pod=alpha-cpu-pod&container_id=cid111", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"alpha-cpu-pod"`) || !strings.Contains(rec.Body.String(), `"unsupported"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"alpha-cpu-pod"`) || !strings.Contains(rec.Body.String(), `"unsupported"`) || !strings.Contains(rec.Body.String(), `"containers":[`) || !strings.Contains(rec.Body.String(), `"is_stale":false`) {
 		t.Fatalf("unexpected /api/resources response (code=%d): %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify expired historical sample is explicitly marked stale
+	store2, err := storage.NewSQLiteStorage(filepath.Join(tmpDir, "stale_res.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store2.WriteResourceSample(&resource.ResourceSample{
+		SampleID: "old-1", RunID: "old", Sequence: 1, Timestamp: time.Now().UTC().Add(-2 * time.Minute),
+		IntervalSeconds: 1.0, ContainerID: "cid-old", ContainerName: "old-c", CgroupID: 99, CgroupPath: "/old",
+		CPU: resource.CPUTelemetry{Status: resource.StatusAvailable}, Memory: resource.MemoryTelemetry{Status: resource.StatusAvailable}, IO: resource.IOTelemetry{Status: resource.StatusAvailable},
+		CPUPressure: resource.PSIMetrics{Status: resource.StatusUnsupported}, MemoryPressure: resource.PSIMetrics{Status: resource.StatusAvailable}, IOPressure: resource.PSIMetrics{Status: resource.StatusAvailable},
+	})
+	_ = store2.Close()
+	srvStale := NewServer(Config{BindAddr: "127.0.0.1", Port: 8080, DBPath: filepath.Join(tmpDir, "stale_res.db"), ResourceInterval: time.Second})
+	srvStale.initDB()
+	defer srvStale.db.Close()
+	sReq := httptest.NewRequest(http.MethodGet, "/api/resources", nil)
+	sRec := httptest.NewRecorder()
+	srvStale.Handler().ServeHTTP(sRec, sReq)
+	if !strings.Contains(sRec.Body.String(), `"all_stale":true`) || !strings.Contains(sRec.Body.String(), `"is_stale":true`) {
+		t.Fatalf("expected stale historical indicator on old samples, got: %s", sRec.Body.String())
 	}
 
 	reqMiss := httptest.NewRequest(http.MethodGet, "/api/resources?tenant=nonexistent", nil)

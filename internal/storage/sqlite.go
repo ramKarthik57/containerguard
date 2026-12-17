@@ -35,8 +35,8 @@ func NewSQLiteStorage(dbPath string) (*SQLiteStorage, error) {
 		return nil, fmt.Errorf("opening sqlite db %s: %w", dbPath, err)
 	}
 
-	// Enable WAL mode for high concurrency
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"); err != nil {
+	// Enable WAL mode with busy timeout for safe concurrent readers and writers
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("setting sqlite pragma: %w", err)
 	}
@@ -508,7 +508,7 @@ func (s *SQLiteStorage) WriteResourceSample(sample *resource.ResourceSample) err
 	ioSomeAvg10, ioSomeTotal, ioFullAvg10 := psiFields(sample.IOPressure)
 
 	query := `
-	INSERT OR IGNORE INTO resource_samples (
+	INSERT INTO resource_samples (
 		sample_id, run_id, sequence, timestamp, interval_seconds,
 		cluster_name, node_name, namespace, pod_name, pod_uid,
 		container_id, container_name, runtime, cgroup_id, cgroup_path,
@@ -578,6 +578,21 @@ func (s *SQLiteStorage) WriteResourceSample(sample *resource.ResourceSample) err
 		string(data),
 	)
 	return err
+}
+
+// HasResourceRunID reports whether the database already contains resource samples for runID.
+func (s *SQLiteStorage) HasResourceRunID(runID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var hit int
+	err := s.db.QueryRow("SELECT 1 FROM resource_samples WHERE run_id = ? LIMIT 1", runID).Scan(&hit)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Close closes the SQLite database handle.

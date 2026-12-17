@@ -39,12 +39,14 @@ type JSONLExportConfig struct {
 	ResourcesLog   string `yaml:"resources_log"`
 }
 
-// ResourceConfig configures read-only cgroup v2 CPU, memory, I/O, and PSI telemetry sampling.
+// ResourceConfig configures bounded, read-only cgroup v2 CPU, memory, I/O, and PSI telemetry sampling.
 type ResourceConfig struct {
-	Enabled    bool          `yaml:"enabled"`
-	Interval   time.Duration `yaml:"interval"`
-	RunID      string        `yaml:"run_id"`
-	CgroupRoot string        `yaml:"cgroup_root"`
+	Enabled     bool          `yaml:"enabled"`
+	Interval    time.Duration `yaml:"interval"`
+	RunID       string        `yaml:"run_id"`
+	CgroupRoot  string        `yaml:"cgroup_root"`
+	MaxSamples  uint64        `yaml:"max_samples"`
+	MaxDuration time.Duration `yaml:"max_duration"`
 }
 
 // PrometheusConfig defines Prometheus metrics server configuration.
@@ -184,9 +186,11 @@ func DefaultConfig() *Config {
 			AllowPodLabelFallback: false,
 		},
 		Resource: ResourceConfig{
-			Enabled:    false,
-			Interval:   1 * time.Second,
-			CgroupRoot: "/sys/fs/cgroup",
+			Enabled:     false,
+			Interval:    1 * time.Second,
+			CgroupRoot:  "/sys/fs/cgroup",
+			MaxSamples:  0,
+			MaxDuration: 0,
 		},
 		Rules: nil,
 	}
@@ -286,8 +290,16 @@ func Validate(cfg *Config) error {
 	if cfg.Daemon.MetricsInterval <= 0 {
 		return fmt.Errorf("daemon.metrics_interval must be positive")
 	}
-	if cfg.Resource.Enabled && cfg.Resource.Interval <= 0 {
-		return fmt.Errorf("resource.interval must be positive when resource telemetry is enabled")
+	if cfg.Resource.Enabled {
+		if cfg.Resource.Interval < 200*time.Millisecond || cfg.Resource.Interval > 60*time.Second {
+			return fmt.Errorf("resource.interval %s out of bounds [200ms, 60s]", cfg.Resource.Interval)
+		}
+		if cfg.Resource.MaxDuration < 0 {
+			return fmt.Errorf("resource.max_duration cannot be negative")
+		}
+		if cfg.Resource.RunID != "" && (strings.Contains(cfg.Resource.RunID, "..") || strings.ContainsAny(cfg.Resource.RunID, "/\\ ")) {
+			return fmt.Errorf("resource.run_id %q contains forbidden path characters", cfg.Resource.RunID)
+		}
 	}
 
 	switch cfg.Mitigation.Mode {

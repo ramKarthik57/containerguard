@@ -8,7 +8,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -128,6 +130,76 @@ func registerPolicyReloadHook(
 	})
 }
 
+func prepareExclusiveResourcePaths(
+	activePolicy *policy.Config,
+	resourceFlag bool,
+	resourceInterval time.Duration,
+	runIDFlag string,
+	runDirFlag string,
+	resourcesLogFlag string,
+	cgroupRootFlag string,
+) (bool, error) {
+	if resourceFlag {
+		activePolicy.Resource.Enabled = true
+	}
+	if resourceInterval > 0 {
+		activePolicy.Resource.Interval = resourceInterval
+	}
+	if runIDFlag != "" {
+		activePolicy.Resource.RunID = runIDFlag
+	}
+	if cgroupRootFlag != "" {
+		activePolicy.Resource.CgroupRoot = cgroupRootFlag
+	} else if activePolicy.Resource.CgroupRoot == "" {
+		activePolicy.Resource.CgroupRoot = "/sys/fs/cgroup"
+	}
+	if resourcesLogFlag != "" {
+		activePolicy.Export.JSONL.ResourcesLog = resourcesLogFlag
+	}
+
+	if !activePolicy.Resource.Enabled {
+		return false, nil
+	}
+	if err := policy.Validate(activePolicy); err != nil {
+		return false, err
+	}
+
+	if activePolicy.Resource.RunID == "" {
+		activePolicy.Resource.RunID = fmt.Sprintf("run_%s_%d", time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
+	}
+	if err := storage.ValidateRunID(activePolicy.Resource.RunID); err != nil {
+		return false, err
+	}
+
+	if runDirFlag != "" {
+		outDir, err := storage.CreateExclusiveRunDir(runDirFlag, activePolicy.Resource.RunID)
+		if err != nil {
+			return false, err
+		}
+		activePolicy.Export.JSONL.EventsLog = filepath.Join(outDir, "exec_paths_events.jsonl")
+		activePolicy.Export.JSONL.AlertsLog = filepath.Join(outDir, "exec_paths_alerts.jsonl")
+		activePolicy.Export.JSONL.MitigationsLog = filepath.Join(outDir, "exec_paths_mitigations.jsonl")
+		activePolicy.Export.JSONL.ResourcesLog = filepath.Join(outDir, "resource_samples.jsonl")
+		if activePolicy.Export.SQLite.Enabled {
+			activePolicy.Export.SQLite.Path = filepath.Join(outDir, fmt.Sprintf("containerguard_%s.db", activePolicy.Resource.RunID))
+		}
+		return true, nil
+	}
+
+	// Refuse accidental reuse of pre-existing resource JSONL or historical SQLite DBs on direct invocation
+	if resLog := activePolicy.Export.JSONL.ResourcesLog; resLog != "" {
+		if _, err := os.Stat(resLog); err == nil {
+			return false, fmt.Errorf("resource JSONL path %s already exists: pass a fresh path, new -run-id with -run-dir, or clean target directory", resLog)
+		}
+	}
+	if activePolicy.Export.SQLite.Enabled && activePolicy.Export.SQLite.Path != "" {
+		if _, err := os.Stat(activePolicy.Export.SQLite.Path); err == nil {
+			return false, fmt.Errorf("SQLite evidence database %s already exists: refusing to reuse historical DB for exclusive resource run %q (pass -run-dir or unique sqlite.path)", activePolicy.Export.SQLite.Path, activePolicy.Resource.RunID)
+		}
+	}
+	return true, nil
+}
+
 func main() {
 	bpfPath := flag.String("bpf", "bpf/execve_events.o", "Path to compiled eBPF ELF object")
 	configPath := flag.String("config", "configs/containerguard.yaml", "Path to YAML policy configuration")
@@ -149,8 +221,9 @@ func main() {
 	k8sNodeScope := flag.Bool("k8s-node-cgroup-scope", false, "Filter foreign-node cgroups when running DaemonSet on a shared kernel")
 	cgroupRoot := flag.String("cgroup-root", "", "Override cgroup v2 root directory (default /sys/fs/cgroup)")
 	resourceEnabled := flag.Bool("resource", false, "Enable Gate G2 read-only cgroup v2 CPU/Memory/IO/PSI resource sampling")
-	resourceInterval := flag.Duration("resource-interval", 0, "Override Gate G2 resource sampling interval (e.g. 1s)")
+	resourceInterval := flag.Duration("resource-interval", 0, "Override Gate G2 resource sampling interval [200ms..60s] (e.g. 1s)")
 	runIDFlag := flag.String("run-id", "", "Unique experimental run ID for resource telemetry attribution")
+	runDirFlag := flag.String("run-dir", "", "Optional base directory for exclusive per-run evidence subdirectories")
 	resourcesLog := flag.String("resources-log", "", "Path to JSONL file for Gate G2 resource samples")
 	flag.Parse()
 
@@ -171,6 +244,14 @@ func main() {
 	if policyMgr != nil {
 		policyMgr.StartSignalReloader()
 		defer policyMgr.Close()
+	}
+
+	// 1b. Enforce exclusive Gate G2 run paths & validation BEFORE opening any DB or JSONL sinks
+	resActive, err := prepareExclusiveResourcePaths(
+		activePolicy, *resourceEnabled, *resourceInterval, *runIDFlag, *runDirFlag, *resourcesLog, *cgroupRoot,
+	)
+	if err != nil {
+		log.Fatalf("[resource] preflight initialization failed: %v", err)
 	}
 
 	// 2. Initialize Telemetry Accounting
@@ -306,43 +387,21 @@ func main() {
 	registerPolicyReloadHook(policyMgr, detectionEngine, mitigEngine, auditLocked)
 
 	// 9b. Initialize Isolated Gate G2 Resource & PSI Sampler (decoupled from eBPF event pipeline)
-	rCfg := activePolicy.Resource
-	if *resourceEnabled {
-		rCfg.Enabled = true
-	}
-	if *resourceInterval > 0 {
-		rCfg.Interval = *resourceInterval
-	}
-	if *runIDFlag != "" {
-		rCfg.RunID = *runIDFlag
-	}
-	if *cgroupRoot != "" {
-		rCfg.CgroupRoot = *cgroupRoot
-	} else if rCfg.CgroupRoot == "" {
-		rCfg.CgroupRoot = "/sys/fs/cgroup"
-	}
-	if rCfg.Enabled {
-		if rCfg.RunID == "" {
-			rCfg.RunID = fmt.Sprintf("run_%s_%d", time.Now().UTC().Format("20060102T150405Z"), os.Getpid())
-		}
-		if err := storage.ValidateRunID(rCfg.RunID); err != nil {
-			log.Fatalf("[resource] %v", err)
-		}
+	var stopResourceSampler func()
+	if resActive {
+		rCfg := activePolicy.Resource
 		resLogPath := activePolicy.Export.JSONL.ResourcesLog
-		if *resourcesLog != "" {
-			resLogPath = *resourcesLog
-		}
 		var sqliteSink resource.SampleSink
 		if sqlStore := exporter.SQLite(); sqlStore != nil {
+			if hasRun, err := sqlStore.HasResourceRunID(rCfg.RunID); err == nil && hasRun {
+				log.Fatalf("[resource] run_id %q already present in database", rCfg.RunID)
+			}
 			sqliteSink = sqlStore
 		}
 		resSink, err := resource.NewMultiSink(resLogPath, sqliteSink)
 		if err != nil {
 			log.Fatalf("[resource] initializing resource sink: %v", err)
 		}
-		defer func() {
-			_ = resSink.Close()
-		}()
 
 		var tp resource.TargetProvider
 		if prov, ok := activeResolver.(resource.TargetProvider); ok {
@@ -356,16 +415,41 @@ func main() {
 			ClusterName: kCfg.ClusterName,
 			CgroupRoot:  rCfg.CgroupRoot,
 			Interval:    rCfg.Interval,
+			MaxSamples:  rCfg.MaxSamples,
+			MaxDuration: rCfg.MaxDuration,
 		}, tp, resSink)
 		exporter.SetResourceMetricsProvider(resSampler)
-		go resSampler.Run(ctx)
-		log.Printf("[resource] Cgroup v2 resource & PSI sampler active (run_id=%s, interval=%s, jsonl=%q)", rCfg.RunID, rCfg.Interval, resLogPath)
-		defer func() {
-			rAcc := resSampler.SnapshotAccounting()
-			rJSON, _ := json.Marshal(rAcc)
-			log.Printf("[resource] Final sampler accounting: %s", string(rJSON))
+
+		resCtx, resCancel := context.WithCancel(ctx)
+		resDone := make(chan struct{})
+		go func() {
+			defer close(resDone)
+			resSampler.Run(resCtx)
 		}()
+		log.Printf("[resource] Cgroup v2 resource & PSI sampler active (run_id=%s, interval=%s, max_samples=%d, max_duration=%s, jsonl=%q)",
+			rCfg.RunID, rCfg.Interval, rCfg.MaxSamples, rCfg.MaxDuration, resLogPath)
+
+		var stopOnce sync.Once
+		stopResourceSampler = func() {
+			stopOnce.Do(func() {
+				resCancel()
+				select {
+				case <-resDone:
+				case <-time.After(3 * time.Second):
+					log.Printf("[resource] warning: resource sampler did not stop within shutdown timeout")
+				}
+				rAcc := resSampler.SnapshotAccounting()
+				rJSON, _ := json.Marshal(rAcc)
+				log.Printf("[resource] Final sampler accounting: %s", string(rJSON))
+				if closeErr := resSink.Close(); closeErr != nil {
+					log.Printf("[resource] warning: closing resource sink: %v", closeErr)
+				}
+			})
+		}
+		// LIFO defer runs BEFORE defer exporter.Close(), ensuring sampler stops cleanly before SQLite closes.
+		defer stopResourceSampler()
 	}
+	_ = stopResourceSampler
 
 	// 10. Initialize TUI Monitor
 	var liveMon *tui.LiveMonitor

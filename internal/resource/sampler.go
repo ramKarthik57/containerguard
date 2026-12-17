@@ -6,12 +6,18 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"cg-smoke-test/internal/container"
+)
+
+const (
+	MinSamplingInterval = 200 * time.Millisecond
+	MaxSamplingInterval = 60 * time.Second
 )
 
 // TargetProvider supplies verified, fresh canonical containers (one entry per active runtime container).
@@ -31,8 +37,10 @@ type SamplerConfig struct {
 	ClusterName  string
 	CgroupRoot   string
 	Interval     time.Duration
-	MaxHistory   int // bounded in-memory ring of recent samples for live queries
-	MaxTrackedID int // bounded prev-state cache to prevent unbounded memory growth
+	MaxHistory   int           // bounded in-memory ring of recent samples for live queries
+	MaxTrackedID int           // bounded prev-state cache to prevent unbounded memory growth
+	MaxSamples   uint64        // 0 = unlimited; when >0, halts sampling safely once cap reached without deleting history
+	MaxDuration  time.Duration // 0 = unlimited; caps run duration safely
 }
 
 // DefaultSamplerConfig returns safe Gate G2 defaults (1s interval, bounded buffers).
@@ -43,30 +51,54 @@ func DefaultSamplerConfig() SamplerConfig {
 		Interval:     1 * time.Second,
 		MaxHistory:   500,
 		MaxTrackedID: 4096,
+		MaxSamples:   0,
+		MaxDuration:  0,
 	}
 }
 
-type priorContainerSample struct {
-	Timestamp     time.Time
-	ContainerID   string
-	CgroupID      uint64
+type priorContainerState struct {
+	Timestamp   time.Time
+	ContainerID string
+	CgroupID    uint64
+	Generation  int
+
+	// Independent per-domain validity & timestamps (G2-001)
+	CPUValid      bool
+	CPUTimestamp  time.Time
 	UsageUSec     uint64
 	NrPeriods     uint64
 	NrThrottled   uint64
 	ThrottledUSec uint64
-	MemEventsHigh uint64
-	MemEventsMax  uint64
-	MemEventsOOM  uint64
-	MemEventsKill uint64
-	IOStatus      AvailabilityStatus
-	IODevices     map[string]IODeviceStat
-	CPUPsiSome    uint64
-	CPUPsiFull    uint64
-	MemPsiSome    uint64
-	MemPsiFull    uint64
-	IOPsiSome     uint64
-	IOPsiFull     uint64
-	Generation    int
+
+	MemEvValid     bool
+	MemEvTimestamp time.Time
+	MemEventsHigh  uint64
+	MemEventsMax   uint64
+	MemEventsOOM   uint64
+	MemEventsKill  uint64
+
+	IOValid     bool
+	IOTimestamp time.Time
+	IODevices   map[string]IODeviceStat
+	IOEverSeen  map[string]bool
+
+	CPUPsiSomeValid bool
+	CPUPsiFullValid bool
+	CPUPsiTimestamp time.Time
+	CPUPsiSome      uint64
+	CPUPsiFull      uint64
+
+	MemPsiSomeValid bool
+	MemPsiFullValid bool
+	MemPsiTimestamp time.Time
+	MemPsiSome      uint64
+	MemPsiFull      uint64
+
+	IOPsiSomeValid bool
+	IOPsiFullValid bool
+	IOPsiTimestamp time.Time
+	IOPsiSome      uint64
+	IOPsiFull      uint64
 }
 
 // Sampler periodically reads read-only cgroup v2 CPU, Memory, IO, and PSI metrics
@@ -79,13 +111,14 @@ type Sampler struct {
 	seq     atomic.Uint64
 
 	mu         sync.Mutex
-	prior      map[string]priorContainerSample
+	startedAt  time.Time
+	prior      map[string]*priorContainerState
 	recent     []ResourceSample
 	accounting SamplerAccounting
 	totalDurUS int64
 }
 
-// NewSampler creates a cgroup v2 resource & PSI sampler.
+// NewSampler creates a cgroup v2 resource & PSI sampler, clamping/enforcing interval bounds cleanly.
 func NewSampler(cfg SamplerConfig, targets TargetProvider, sink SampleSink) *Sampler {
 	def := DefaultSamplerConfig()
 	if cfg.CgroupRoot == "" {
@@ -93,6 +126,10 @@ func NewSampler(cfg SamplerConfig, targets TargetProvider, sink SampleSink) *Sam
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = def.Interval
+	} else if cfg.Interval < MinSamplingInterval {
+		cfg.Interval = MinSamplingInterval
+	} else if cfg.Interval > MaxSamplingInterval {
+		cfg.Interval = MaxSamplingInterval
 	}
 	if cfg.MaxHistory <= 0 {
 		cfg.MaxHistory = def.MaxHistory
@@ -105,30 +142,66 @@ func NewSampler(cfg SamplerConfig, targets TargetProvider, sink SampleSink) *Sam
 		targets: targets,
 		sink:    sink,
 		nowFn:   time.Now,
-		prior:   make(map[string]priorContainerSample),
+		prior:   make(map[string]*priorContainerState),
 		recent:  make([]ResourceSample, 0, cfg.MaxHistory),
 	}
 }
 
-// Run launches periodic non-intrusive resource collection until ctx cancels.
+// Run launches periodic non-intrusive resource collection until ctx cancels or operational bounds are reached.
 func (s *Sampler) Run(ctx context.Context) {
 	if !s.cfg.Enabled {
 		return
 	}
+	s.mu.Lock()
+	if s.startedAt.IsZero() {
+		s.startedAt = s.nowFn()
+	}
+	s.mu.Unlock()
+
+	if s.boundsExceeded() {
+		return
+	}
 	s.SampleOnce()
+
 	ticker := time.NewTicker(s.cfg.Interval)
 	defer ticker.Stop()
 	for {
+		if s.boundsExceeded() {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if s.boundsExceeded() {
+				return
+			}
 			s.SampleOnce()
 		}
 	}
 }
 
-// SnapshotAccounting returns current sampler telemetry counters.
+func (s *Sampler) boundsExceeded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.MaxSamples > 0 && s.accounting.SamplesCollected >= s.cfg.MaxSamples {
+		if !s.accounting.StoppedBySampleLimit {
+			s.accounting.StoppedBySampleLimit = true
+			log.Printf("[resource] Operational cap max_samples=%d reached; halting resource sampler without altering prior evidence", s.cfg.MaxSamples)
+		}
+		return true
+	}
+	if s.cfg.MaxDuration > 0 && !s.startedAt.IsZero() && s.nowFn().Sub(s.startedAt) >= s.cfg.MaxDuration {
+		if !s.accounting.StoppedBySampleLimit {
+			s.accounting.StoppedBySampleLimit = true
+			log.Printf("[resource] Operational cap max_duration=%s reached; halting resource sampler cleanly", s.cfg.MaxDuration)
+		}
+		return true
+	}
+	return false
+}
+
+// SnapshotAccounting returns current sampler telemetry counters safely.
 func (s *Sampler) SnapshotAccounting() SamplerAccounting {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -146,19 +219,21 @@ func (s *Sampler) RecentSamples() []ResourceSample {
 
 // SampleOnce collects one synchronized pass over all verified canonical containers.
 func (s *Sampler) SampleOnce() []ResourceSample {
-	if s.targets == nil {
+	if s.targets == nil || s.boundsExceeded() {
 		return nil
 	}
 	tickStart := s.nowFn()
 	containers := s.targets.CanonicalContainers()
 
-	// Guarantee strict deduplication per tick across cgroup ID and container ID.
 	seenInodes := make(map[uint64]bool, len(containers))
 	seenIDs := make(map[string]bool, len(containers))
 	activeIDs := make(map[string]bool, len(containers))
 	emitted := make([]ResourceSample, 0, len(containers))
 
 	for _, info := range containers {
+		if s.boundsExceeded() {
+			break
+		}
 		if info.ID == "" || info.CgroupID == 0 || info.CgroupPath == "" {
 			continue
 		}
@@ -180,12 +255,24 @@ func (s *Sampler) SampleOnce() []ResourceSample {
 		sample.SampleDurationUSec = s.nowFn().Sub(sampleStart).Microseconds()
 
 		if s.sink != nil {
-			if err := s.sink.WriteResourceSample(&sample); err != nil {
-				log.Printf("[resource] persistence error for %s: %v", shortID(info.ID), err)
-				s.mu.Lock()
+			pStart := s.nowFn()
+			err := s.sink.WriteResourceSample(&sample)
+			pWait := s.nowFn().Sub(pStart).Microseconds()
+			s.mu.Lock()
+			s.accounting.LastPersistWaitUSec = pWait
+			if pWait > s.accounting.MaxPersistWaitUSec {
+				s.accounting.MaxPersistWaitUSec = pWait
+			}
+			if err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "duplicate") || strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
+					s.accounting.DuplicateCollisions++
+				}
 				s.accounting.PersistenceFailures++
 				s.mu.Unlock()
+				log.Printf("[resource] persistence error for %s: %v", shortID(info.ID), err)
+				continue
 			}
+			s.mu.Unlock()
 		}
 
 		s.mu.Lock()
@@ -207,7 +294,6 @@ func (s *Sampler) SampleOnce() []ResourceSample {
 	s.mu.Lock()
 	s.accounting.TicksExecuted++
 	s.accounting.LastTickDurationUSec = tickDurUS
-	// Prune containers that disappeared or expired so baseline cache cannot leak memory
 	for id := range s.prior {
 		if !activeIDs[id] {
 			delete(s.prior, id)
@@ -234,7 +320,6 @@ func (s *Sampler) collectContainer(info container.ContainerInfo, ts time.Time) (
 	}
 	st, ok := stInfo.Sys().(*syscall.Stat_t)
 	if !ok || uint64(st.Ino) != info.CgroupID {
-		// Stale or replaced cgroup directory between resolver sync and sample read: fail closed without misattribution.
 		return ResourceSample{}, false
 	}
 
@@ -274,182 +359,368 @@ func (s *Sampler) applyDeltas(sample *ResourceSample, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	curPrior := priorContainerSample{
-		Timestamp:     now,
-		ContainerID:   sample.ContainerID,
-		CgroupID:      sample.CgroupID,
-		UsageUSec:     sample.CPU.UsageUSec,
-		NrPeriods:     sample.CPU.NrPeriods,
-		NrThrottled:   sample.CPU.NrThrottled,
-		ThrottledUSec: sample.CPU.ThrottledUSec,
-		MemEventsHigh: sample.Memory.Events.High,
-		MemEventsMax:  sample.Memory.Events.Max,
-		MemEventsOOM:  sample.Memory.Events.OOM,
-		MemEventsKill: sample.Memory.Events.OOMKill,
-		IOStatus:      sample.IO.Status,
-		IODevices:     make(map[string]IODeviceStat, len(sample.IO.Devices)),
-		Generation:    1,
-	}
-	for _, dev := range sample.IO.Devices {
-		curPrior.IODevices[dev.Device] = dev
-	}
-	if sample.CPUPressure.Some != nil {
-		curPrior.CPUPsiSome = sample.CPUPressure.Some.TotalUSec
-	}
-	if sample.CPUPressure.Full != nil {
-		curPrior.CPUPsiFull = sample.CPUPressure.Full.TotalUSec
-	}
-	if sample.MemoryPressure.Some != nil {
-		curPrior.MemPsiSome = sample.MemoryPressure.Some.TotalUSec
-	}
-	if sample.MemoryPressure.Full != nil {
-		curPrior.MemPsiFull = sample.MemoryPressure.Full.TotalUSec
-	}
-	if sample.IOPressure.Some != nil {
-		curPrior.IOPsiSome = sample.IOPressure.Some.TotalUSec
-	}
-	if sample.IOPressure.Full != nil {
-		curPrior.IOPsiFull = sample.IOPressure.Full.TotalUSec
-	}
-
 	prev, exists := s.prior[sample.ContainerID]
-	if !exists {
-		sample.Generation = 1
+	if !exists || prev.ContainerID != sample.ContainerID || prev.CgroupID != sample.CgroupID {
+		gen := 1
+		status := "baseline"
+		note := "initial baseline sample"
+		if exists {
+			gen = prev.Generation + 1
+			status = "reset"
+			note = "container instance or cgroup inode changed; baseline reset"
+			s.accounting.CounterResets++
+		}
+		sample.Generation = gen
 		sample.IsDeltaValid = false
-		sample.DeltaNote = "initial baseline sample"
-		s.prior[sample.ContainerID] = curPrior
+		sample.DeltaStatus = status
+		sample.DeltaNote = note
+		s.prior[sample.ContainerID] = newPriorState(sample, now, gen)
 		return
 	}
 
-	if prev.ContainerID != sample.ContainerID || prev.CgroupID != sample.CgroupID {
-		curPrior.Generation = prev.Generation + 1
-		sample.Generation = curPrior.Generation
-		sample.IsDeltaValid = false
-		sample.DeltaNote = "container instance or cgroup inode changed; baseline reset"
-		s.accounting.CounterResets++
-		s.prior[sample.ContainerID] = curPrior
-		return
-	}
-
-	dtSec := now.Sub(prev.Timestamp).Seconds()
-	if dtSec <= 0 {
+	dtGlobal := now.Sub(prev.Timestamp).Seconds()
+	if dtGlobal <= 0 {
 		sample.Generation = prev.Generation
 		sample.IsDeltaValid = false
+		sample.DeltaStatus = "baseline"
 		sample.DeltaNote = "non-positive sampling interval"
 		return
 	}
-
-	// Guard against cumulative CPU counter reset
-	if sample.CPU.Status == StatusAvailable && sample.CPU.UsageUSec < prev.UsageUSec {
-		curPrior.Generation = prev.Generation + 1
-		sample.Generation = curPrior.Generation
-		sample.IsDeltaValid = false
-		sample.DeltaNote = "cumulative cpu.stat counter reset detected; skipped invalid negative delta"
-		s.accounting.CounterResets++
-		s.prior[sample.ContainerID] = curPrior
-		return
-	}
-
-	curPrior.Generation = prev.Generation
+	sample.IntervalSeconds = dtGlobal
 	sample.Generation = prev.Generation
-	sample.IntervalSeconds = dtSec
-	sample.IsDeltaValid = true
 
-	// CPU derived rates
+	var resetOccurred bool
+	var recoveryOccurred bool
+
+	// 1. CPU domain (independent validity)
 	if sample.CPU.Status == StatusAvailable {
-		dUsageUS := sample.CPU.UsageUSec - prev.UsageUSec
-		cores := (float64(dUsageUS) / 1e6) / dtSec
-		sample.CPU.HasValidDelta = true
-		sample.CPU.CoresConsumed = cores
-		sample.CPU.PercentSingleCPU = cores * 100.0
-		if !sample.CPU.UnlimitedQuota && sample.CPU.EffectiveCoresLimit > 0 {
-			util := (cores / sample.CPU.EffectiveCoresLimit) * 100.0
-			sample.CPU.QuotaUtilizationPct = &util
+		dtCPU := now.Sub(prev.CPUTimestamp).Seconds()
+		if !prev.CPUValid || dtCPU <= 0 {
+			sample.CPU.HasValidDelta = false
+			if prev.Timestamp.Before(now) && !prev.CPUValid {
+				recoveryOccurred = true
+				sample.CPU.DeltaNote = "recovery baseline after unavailable cpu.stat measurement"
+			}
+			prev.CPUValid = true
+			prev.CPUTimestamp = now
+			prev.UsageUSec = sample.CPU.UsageUSec
+			prev.NrPeriods = sample.CPU.NrPeriods
+			prev.NrThrottled = sample.CPU.NrThrottled
+			prev.ThrottledUSec = sample.CPU.ThrottledUSec
+		} else if sample.CPU.UsageUSec < prev.UsageUSec {
+			resetOccurred = true
+			sample.CPU.HasValidDelta = false
+			sample.CPU.DeltaNote = "cpu.stat counter reset detected"
+			prev.Generation++
+			sample.Generation = prev.Generation
+			s.accounting.CounterResets++
+			prev.CPUValid = true
+			prev.CPUTimestamp = now
+			prev.UsageUSec = sample.CPU.UsageUSec
+			prev.NrPeriods = sample.CPU.NrPeriods
+			prev.NrThrottled = sample.CPU.NrThrottled
+			prev.ThrottledUSec = sample.CPU.ThrottledUSec
+		} else {
+			dUsageUS := sample.CPU.UsageUSec - prev.UsageUSec
+			cores := (float64(dUsageUS) / 1e6) / dtCPU
+			sample.CPU.HasValidDelta = true
+			sample.CPU.CoresConsumed = cores
+			sample.CPU.PercentSingleCPU = cores * 100.0
+			if !sample.CPU.UnlimitedQuota && sample.CPU.EffectiveCoresLimit > 0 {
+				util := (cores / sample.CPU.EffectiveCoresLimit) * 100.0
+				sample.CPU.QuotaUtilizationPct = &util
+			}
+			if sample.CPU.NrPeriods >= prev.NrPeriods {
+				sample.CPU.DeltaNrPeriods = sample.CPU.NrPeriods - prev.NrPeriods
+			}
+			if sample.CPU.NrThrottled >= prev.NrThrottled {
+				sample.CPU.DeltaNrThrottled = sample.CPU.NrThrottled - prev.NrThrottled
+			}
+			if sample.CPU.ThrottledUSec >= prev.ThrottledUSec {
+				sample.CPU.DeltaThrottledUSec = sample.CPU.ThrottledUSec - prev.ThrottledUSec
+			}
+			if sample.CPU.DeltaNrPeriods > 0 {
+				sample.CPU.ThrottledPeriodPct = (float64(sample.CPU.DeltaNrThrottled) / float64(sample.CPU.DeltaNrPeriods)) * 100.0
+			}
+			prev.CPUTimestamp = now
+			prev.UsageUSec = sample.CPU.UsageUSec
+			prev.NrPeriods = sample.CPU.NrPeriods
+			prev.NrThrottled = sample.CPU.NrThrottled
+			prev.ThrottledUSec = sample.CPU.ThrottledUSec
 		}
-		if sample.CPU.NrPeriods >= prev.NrPeriods {
-			sample.CPU.DeltaNrPeriods = sample.CPU.NrPeriods - prev.NrPeriods
-		}
-		if sample.CPU.NrThrottled >= prev.NrThrottled {
-			sample.CPU.DeltaNrThrottled = sample.CPU.NrThrottled - prev.NrThrottled
-		}
-		if sample.CPU.ThrottledUSec >= prev.ThrottledUSec {
-			sample.CPU.DeltaThrottledUSec = sample.CPU.ThrottledUSec - prev.ThrottledUSec
-		}
-		if sample.CPU.DeltaNrPeriods > 0 {
-			sample.CPU.ThrottledPeriodPct = (float64(sample.CPU.DeltaNrThrottled) / float64(sample.CPU.DeltaNrPeriods)) * 100.0
-		}
+	} else {
+		// Unavailable/malformed CPU: invalidate CPU prior so recovery starts a fresh baseline cleanly (G2-001)
+		prev.CPUValid = false
+		sample.CPU.HasValidDelta = false
 	}
 
-	// Memory event cumulative deltas
+	// 2. Memory events domain (independent validity)
 	if sample.Memory.Events.Status == StatusAvailable {
-		if sample.Memory.Events.High >= prev.MemEventsHigh {
+		if !prev.MemEvValid {
+			if prev.Timestamp.Before(now) {
+				recoveryOccurred = true
+			}
+			prev.MemEvValid = true
+			prev.MemEvTimestamp = now
+			prev.MemEventsHigh = sample.Memory.Events.High
+			prev.MemEventsMax = sample.Memory.Events.Max
+			prev.MemEventsOOM = sample.Memory.Events.OOM
+			prev.MemEventsKill = sample.Memory.Events.OOMKill
+		} else if sample.Memory.Events.High < prev.MemEventsHigh || sample.Memory.Events.Max < prev.MemEventsMax ||
+			sample.Memory.Events.OOM < prev.MemEventsOOM || sample.Memory.Events.OOMKill < prev.MemEventsKill {
+			resetOccurred = true
+			s.accounting.CounterResets++
+			prev.MemEvTimestamp = now
+			prev.MemEventsHigh = sample.Memory.Events.High
+			prev.MemEventsMax = sample.Memory.Events.Max
+			prev.MemEventsOOM = sample.Memory.Events.OOM
+			prev.MemEventsKill = sample.Memory.Events.OOMKill
+		} else {
+			sample.Memory.Events.HasValidDelta = true
 			sample.Memory.Events.DeltaHigh = sample.Memory.Events.High - prev.MemEventsHigh
-		}
-		if sample.Memory.Events.Max >= prev.MemEventsMax {
 			sample.Memory.Events.DeltaMax = sample.Memory.Events.Max - prev.MemEventsMax
-		}
-		if sample.Memory.Events.OOM >= prev.MemEventsOOM {
 			sample.Memory.Events.DeltaOOM = sample.Memory.Events.OOM - prev.MemEventsOOM
-		}
-		if sample.Memory.Events.OOMKill >= prev.MemEventsKill {
 			sample.Memory.Events.DeltaOOMKill = sample.Memory.Events.OOMKill - prev.MemEventsKill
+			prev.MemEvTimestamp = now
+			prev.MemEventsHigh = sample.Memory.Events.High
+			prev.MemEventsMax = sample.Memory.Events.Max
+			prev.MemEventsOOM = sample.Memory.Events.OOM
+			prev.MemEventsKill = sample.Memory.Events.OOMKill
 		}
+	} else {
+		prev.MemEvValid = false
 	}
 
-	// I/O per-device rates (guarding per-device counter reset individually)
+	// 3. Block I/O domain (independent validity & per-device counter reset protection)
 	if sample.IO.Status == StatusAvailable {
-		ioValid := true
-		var totRBps, totWBps float64
-		for i := range sample.IO.Devices {
-			dev := &sample.IO.Devices[i]
-			prevDev, ok := prev.IODevices[dev.Device]
-			if !ok {
-				// On Linux cgroup v2, io.stat omits a device until its first I/O operation.
-				// If previous tick already observed valid io.stat for this same container instance, treat missing device as 0 prior baseline.
-				if prev.IOStatus != StatusAvailable {
+		dtIO := now.Sub(prev.IOTimestamp).Seconds()
+		if !prev.IOValid || dtIO <= 0 {
+			if prev.Timestamp.Before(now) && !prev.IOValid {
+				recoveryOccurred = true
+			}
+			prev.IOValid = true
+			prev.IOTimestamp = now
+			prev.IODevices = make(map[string]IODeviceStat, len(sample.IO.Devices))
+			if prev.IOEverSeen == nil {
+				prev.IOEverSeen = make(map[string]bool)
+			}
+			for _, dev := range sample.IO.Devices {
+				prev.IODevices[dev.Device] = dev
+				prev.IOEverSeen[dev.Device] = true
+			}
+		} else {
+			ioValid := true
+			var totRBps, totWBps float64
+			nextDevs := make(map[string]IODeviceStat, len(sample.IO.Devices))
+			for i := range sample.IO.Devices {
+				dev := &sample.IO.Devices[i]
+				prevDev, hadPrev := prev.IODevices[dev.Device]
+				if !hadPrev {
+					if prev.IOEverSeen[dev.Device] {
+						// Device previously disappeared and reappeared -> treat reappearance as new baseline, never fake zero delta
+						dev.HasValidDelta = false
+						ioValid = false
+						recoveryOccurred = true
+						nextDevs[dev.Device] = *dev
+						continue
+					}
+					// First I/O materialization on an already-tracked container whose io.stat was legitimately empty
+					prevDev = IODeviceStat{Device: dev.Device}
+				}
+				if dev.RBytes < prevDev.RBytes || dev.WBytes < prevDev.WBytes || dev.RIOs < prevDev.RIOs || dev.WIOS < prevDev.WIOS {
+					dev.HasValidDelta = false
+					ioValid = false
+					resetOccurred = true
+					s.accounting.CounterResets++
+					sample.DeltaNote = appendNote(sample.DeltaNote, "io.stat counter reset on "+dev.Device)
+					nextDevs[dev.Device] = *dev
 					continue
 				}
-				prevDev = IODeviceStat{Device: dev.Device}
+				dev.HasValidDelta = true
+				dev.ReadBytesPerSec = float64(dev.RBytes-prevDev.RBytes) / dtIO
+				dev.WriteBytesPerSec = float64(dev.WBytes-prevDev.WBytes) / dtIO
+				dev.ReadIOsPerSec = float64(dev.RIOs-prevDev.RIOs) / dtIO
+				dev.WriteIOsPerSec = float64(dev.WIOS-prevDev.WIOS) / dtIO
+				totRBps += dev.ReadBytesPerSec
+				totWBps += dev.WriteBytesPerSec
+				nextDevs[dev.Device] = *dev
+				prev.IOEverSeen[dev.Device] = true
 			}
-			if dev.RBytes < prevDev.RBytes || dev.WBytes < prevDev.WBytes || dev.RIOs < prevDev.RIOs || dev.WIOS < prevDev.WIOS {
-				ioValid = false
-				s.accounting.CounterResets++
-				sample.DeltaNote = "io.stat device counter reset detected on " + dev.Device
-				continue
-			}
-			dev.ReadBytesPerSec = float64(dev.RBytes-prevDev.RBytes) / dtSec
-			dev.WriteBytesPerSec = float64(dev.WBytes-prevDev.WBytes) / dtSec
-			dev.ReadIOsPerSec = float64(dev.RIOs-prevDev.RIOs) / dtSec
-			dev.WriteIOsPerSec = float64(dev.WIOS-prevDev.WIOS) / dtSec
-			totRBps += dev.ReadBytesPerSec
-			totWBps += dev.WriteBytesPerSec
+			sample.IO.HasValidDelta = ioValid
+			sample.IO.ReadBytesPerSec = totRBps
+			sample.IO.WriteBytesPerSec = totWBps
+			prev.IOTimestamp = now
+			prev.IODevices = nextDevs
 		}
-		sample.IO.HasValidDelta = ioValid
-		sample.IO.ReadBytesPerSec = totRBps
-		sample.IO.WriteBytesPerSec = totWBps
+	} else {
+		prev.IOValid = false
+		sample.IO.HasValidDelta = false
 	}
 
-	// PSI total_usec deltas
-	applyPSIDelta(&sample.CPUPressure, prev.CPUPsiSome, prev.CPUPsiFull, dtSec)
-	applyPSIDelta(&sample.MemoryPressure, prev.MemPsiSome, prev.MemPsiFull, dtSec)
-	applyPSIDelta(&sample.IOPressure, prev.IOPsiSome, prev.IOPsiFull, dtSec)
+	// 4. PSI domains (CPU, Memory, I/O evaluated independently with invalidation on error/unavailable)
+	applyDomainPSI(&sample.CPUPressure, &prev.CPUPsiSomeValid, &prev.CPUPsiFullValid, &prev.CPUPsiTimestamp, &prev.CPUPsiSome, &prev.CPUPsiFull, now, &resetOccurred, &recoveryOccurred, s)
+	applyDomainPSI(&sample.MemoryPressure, &prev.MemPsiSomeValid, &prev.MemPsiFullValid, &prev.MemPsiTimestamp, &prev.MemPsiSome, &prev.MemPsiFull, now, &resetOccurred, &recoveryOccurred, s)
+	applyDomainPSI(&sample.IOPressure, &prev.IOPsiSomeValid, &prev.IOPsiFullValid, &prev.IOPsiTimestamp, &prev.IOPsiSome, &prev.IOPsiFull, now, &resetOccurred, &recoveryOccurred, s)
 
-	s.prior[sample.ContainerID] = curPrior
+	prev.Timestamp = now
+
+	// Overall sample delta classification
+	switch {
+	case resetOccurred:
+		sample.DeltaStatus = "reset"
+		sample.IsDeltaValid = false
+	case !sample.CPU.HasValidDelta && recoveryOccurred:
+		sample.DeltaStatus = "recovered"
+		sample.IsDeltaValid = false
+	case sample.CPU.HasValidDelta && !recoveryOccurred && (!sample.IO.Status.isAvail() || sample.IO.HasValidDelta):
+		sample.DeltaStatus = "valid"
+		sample.IsDeltaValid = true
+	case sample.CPU.HasValidDelta:
+		sample.DeltaStatus = "partial"
+		sample.IsDeltaValid = true
+		sample.DeltaNote = appendNote(sample.DeltaNote, "one or more optional telemetry domains unavailable/re-baselined")
+	default:
+		sample.DeltaStatus = "baseline"
+		sample.IsDeltaValid = false
+	}
 }
 
-func applyPSIDelta(p *PSIMetrics, prevSome, prevFull uint64, dtSec float64) {
-	if p.Status != StatusAvailable || dtSec <= 0 {
+func (st AvailabilityStatus) isAvail() bool {
+	return st == StatusAvailable
+}
+
+func applyDomainPSI(
+	p *PSIMetrics,
+	someValid, fullValid *bool,
+	prevTS *time.Time,
+	prevSome, prevFull *uint64,
+	now time.Time,
+	resetOccurred, recoveryOccurred *bool,
+	s *Sampler,
+) {
+	if p.Status != StatusAvailable {
+		*someValid = false
+		*fullValid = false
 		return
 	}
-	intervalUSec := dtSec * 1e6
-	if p.Some != nil && p.Some.TotalUSec >= prevSome {
-		p.Some.DeltaTotalUSec = p.Some.TotalUSec - prevSome
-		p.Some.IntervalPressurePct = (float64(p.Some.DeltaTotalUSec) / intervalUSec) * 100.0
+	dt := now.Sub(*prevTS).Seconds()
+
+	if p.Some != nil {
+		if !*someValid || dt <= 0 {
+			if !prevTS.IsZero() && prevTS.Before(now) && !*someValid {
+				*recoveryOccurred = true
+			}
+			*someValid = true
+			*prevSome = p.Some.TotalUSec
+		} else if p.Some.TotalUSec < *prevSome {
+			*resetOccurred = true
+			s.accounting.CounterResets++
+			*prevSome = p.Some.TotalUSec
+		} else {
+			p.Some.HasValidDelta = true
+			p.Some.DeltaTotalUSec = p.Some.TotalUSec - *prevSome
+			p.Some.IntervalPressurePct = (float64(p.Some.DeltaTotalUSec) / (dt * 1e6)) * 100.0
+			*prevSome = p.Some.TotalUSec
+		}
+	} else {
+		*someValid = false
 	}
-	if p.Full != nil && p.Full.TotalUSec >= prevFull {
-		p.Full.DeltaTotalUSec = p.Full.TotalUSec - prevFull
-		p.Full.IntervalPressurePct = (float64(p.Full.DeltaTotalUSec) / intervalUSec) * 100.0
+
+	if p.Full != nil {
+		if !*fullValid || dt <= 0 {
+			*fullValid = true
+			*prevFull = p.Full.TotalUSec
+		} else if p.Full.TotalUSec < *prevFull {
+			*resetOccurred = true
+			s.accounting.CounterResets++
+			*prevFull = p.Full.TotalUSec
+		} else {
+			p.Full.HasValidDelta = true
+			p.Full.DeltaTotalUSec = p.Full.TotalUSec - *prevFull
+			p.Full.IntervalPressurePct = (float64(p.Full.DeltaTotalUSec) / (dt * 1e6)) * 100.0
+			*prevFull = p.Full.TotalUSec
+		}
+	} else {
+		*fullValid = false
 	}
+
+	*prevTS = now
+}
+
+func newPriorState(sample *ResourceSample, now time.Time, gen int) *priorContainerState {
+	st := &priorContainerState{
+		Timestamp:   now,
+		ContainerID: sample.ContainerID,
+		CgroupID:    sample.CgroupID,
+		Generation:  gen,
+		IODevices:   make(map[string]IODeviceStat),
+		IOEverSeen:  make(map[string]bool),
+	}
+	if sample.CPU.Status == StatusAvailable {
+		st.CPUValid = true
+		st.CPUTimestamp = now
+		st.UsageUSec = sample.CPU.UsageUSec
+		st.NrPeriods = sample.CPU.NrPeriods
+		st.NrThrottled = sample.CPU.NrThrottled
+		st.ThrottledUSec = sample.CPU.ThrottledUSec
+	}
+	if sample.Memory.Events.Status == StatusAvailable {
+		st.MemEvValid = true
+		st.MemEvTimestamp = now
+		st.MemEventsHigh = sample.Memory.Events.High
+		st.MemEventsMax = sample.Memory.Events.Max
+		st.MemEventsOOM = sample.Memory.Events.OOM
+		st.MemEventsKill = sample.Memory.Events.OOMKill
+	}
+	if sample.IO.Status == StatusAvailable {
+		st.IOValid = true
+		st.IOTimestamp = now
+		for _, d := range sample.IO.Devices {
+			st.IODevices[d.Device] = d
+			st.IOEverSeen[d.Device] = true
+		}
+	}
+	if sample.CPUPressure.Status == StatusAvailable {
+		st.CPUPsiTimestamp = now
+		if sample.CPUPressure.Some != nil {
+			st.CPUPsiSomeValid = true
+			st.CPUPsiSome = sample.CPUPressure.Some.TotalUSec
+		}
+		if sample.CPUPressure.Full != nil {
+			st.CPUPsiFullValid = true
+			st.CPUPsiFull = sample.CPUPressure.Full.TotalUSec
+		}
+	}
+	if sample.MemoryPressure.Status == StatusAvailable {
+		st.MemPsiTimestamp = now
+		if sample.MemoryPressure.Some != nil {
+			st.MemPsiSomeValid = true
+			st.MemPsiSome = sample.MemoryPressure.Some.TotalUSec
+		}
+		if sample.MemoryPressure.Full != nil {
+			st.MemPsiFullValid = true
+			st.MemPsiFull = sample.MemoryPressure.Full.TotalUSec
+		}
+	}
+	if sample.IOPressure.Status == StatusAvailable {
+		st.IOPsiTimestamp = now
+		if sample.IOPressure.Some != nil {
+			st.IOPsiSomeValid = true
+			st.IOPsiSome = sample.IOPressure.Some.TotalUSec
+		}
+		if sample.IOPressure.Full != nil {
+			st.IOPsiFullValid = true
+			st.IOPsiFull = sample.IOPressure.Full.TotalUSec
+		}
+	}
+	return st
+}
+
+func appendNote(base, extra string) string {
+	if base == "" {
+		return extra
+	}
+	return base + "; " + extra
 }
 
 func readCPU(cgDir string) CPUTelemetry {
@@ -493,8 +764,13 @@ func readMemory(cgDir string) MemoryTelemetry {
 	out := MemoryTelemetry{Status: StatusUnavailable, MaxStatus: StatusUnavailable, HighStatus: StatusUnavailable, StatStatus: StatusUnavailable, Events: MemoryEvents{Status: StatusUnavailable}}
 	if data, err := os.ReadFile(filepath.Join(cgDir, "memory.current")); err != nil {
 		out.Status, out.ErrorNote = classifyReadError(err)
-	} else if cur, _, pErr := ParseSingleUint64OrMax(string(data)); pErr != nil {
-		out.Status, out.ErrorNote = StatusError, pErr.Error()
+	} else if cur, isMax, pErr := ParseSingleUint64OrMax(string(data)); pErr != nil || isMax {
+		out.Status = StatusError
+		if pErr != nil {
+			out.ErrorNote = pErr.Error()
+		} else {
+			out.ErrorNote = "memory.current cannot be 'max'"
+		}
 	} else {
 		out.Status = StatusAvailable
 		out.CurrentBytes = cur
@@ -524,9 +800,10 @@ func readMemory(cgDir string) MemoryTelemetry {
 
 	if data, err := os.ReadFile(filepath.Join(cgDir, "memory.stat")); err != nil {
 		out.StatStatus, _ = classifyReadError(err)
+	} else if kv, pErr := parseKVUint64LinesStrict(string(data)); pErr != nil {
+		out.StatStatus = StatusError
 	} else {
 		out.StatStatus = StatusAvailable
-		kv := parseKVUint64Lines(string(data))
 		out.AnonBytes = kv["anon"]
 		out.FileBytes = kv["file"]
 		out.KernelBytes = kv["kernel"]
@@ -538,9 +815,11 @@ func readMemory(cgDir string) MemoryTelemetry {
 
 	if data, err := os.ReadFile(filepath.Join(cgDir, "memory.events")); err != nil {
 		out.Events.Status, out.Events.ErrorNote = classifyReadError(err)
+	} else if kv, pErr := parseKVUint64LinesStrict(string(data)); pErr != nil {
+		out.Events.Status = StatusError
+		out.Events.ErrorNote = pErr.Error()
 	} else {
 		out.Events.Status = StatusAvailable
-		kv := parseKVUint64Lines(string(data))
 		out.Events.Low = kv["low"]
 		out.Events.High = kv["high"]
 		out.Events.Max = kv["max"]

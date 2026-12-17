@@ -221,6 +221,9 @@ func TestSamplerRatesQuotaUnlimitedCounterResetMissingPSIAndDeduplication(t *tes
 func TestSamplerStopsCleanlyOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := NewSampler(SamplerConfig{Enabled: true, RunID: "g2_stop", Interval: 20 * time.Millisecond}, &stubTargets{}, &memSink{})
+	if s.cfg.Interval != MinSamplingInterval {
+		t.Fatalf("expected interval clamped to MinSamplingInterval (%s), got %s", MinSamplingInterval, s.cfg.Interval)
+	}
 	done := make(chan struct{})
 	go func() {
 		s.Run(ctx)
@@ -232,5 +235,90 @@ func TestSamplerStopsCleanlyOnContextCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatalf("Sampler.Run did not exit cleanly on context cancellation")
+	}
+}
+
+func TestSamplerValidUnavailableValidRecoveryAndMaxSamples(t *testing.T) {
+	cgRoot := t.TempDir()
+	cgRel := "/kubepods.slice/pod-recov/cri-containerd-cidrecov.scope"
+	cgDir := filepath.Join(cgRoot, filepath.FromSlash(cgRel))
+	populateFakeContainerCgroup(t, cgDir, 1_000_000, 10*1024*1024, "100000 100000\n", "67108864\n",
+		"8:48 rbytes=1000 wbytes=2000 rios=1 wios=2 dbytes=0 dios=0\n",
+		"some avg10=1.00 avg60=0.50 avg300=0.10 total=100000\nfull avg10=0.50 avg60=0.10 avg300=0.00 total=20000\n",
+	)
+	ino := inodeOf(t, cgDir)
+	targets := &stubTargets{
+		items: []container.ContainerInfo{{ID: "cidrecov", Name: "ns/pod/c", Runtime: "containerd", CgroupID: ino, CgroupPath: cgRel}},
+	}
+	sink := &memSink{}
+	clock := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	s := NewSampler(SamplerConfig{Enabled: true, RunID: "g2_recov", CgroupRoot: cgRoot, Interval: time.Second}, targets, sink)
+	s.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	tickStep := func(d time.Duration) {
+		mu.Lock()
+		clock = clock.Add(d)
+		mu.Unlock()
+	}
+
+	// Tick 1: baseline
+	s.SampleOnce()
+
+	// Tick 2: normal valid (+200k CPU, +50k PSI)
+	tickStep(time.Second)
+	populateFakeContainerCgroup(t, cgDir, 1_200_000, 10*1024*1024, "100000 100000\n", "67108864\n",
+		"8:48 rbytes=1000 wbytes=2000 rios=1 wios=2 dbytes=0 dios=0\n",
+		"some avg10=1.00 avg60=0.50 avg300=0.10 total=150000\nfull avg10=0.50 avg60=0.10 avg300=0.00 total=20000\n",
+	)
+	r2 := s.SampleOnce()[0]
+	if !r2.IsDeltaValid || !r2.CPU.HasValidDelta || !r2.CPUPressure.Some.HasValidDelta {
+		t.Fatalf("expected valid CPU & PSI deltas on tick 2, got %+v", r2)
+	}
+
+	// Tick 3: cpu.stat, cpu.pressure, and io.stat device temporarily unavailable / corrupted
+	tickStep(time.Second)
+	_ = os.Remove(filepath.Join(cgDir, "cpu.stat"))
+	_ = os.Remove(filepath.Join(cgDir, "cpu.pressure"))
+	writeCGFile(t, cgDir, "io.stat", "\n") // device 8:48 disappeared
+	r3 := s.SampleOnce()[0]
+	if r3.CPU.Status != StatusUnavailable || r3.CPU.HasValidDelta || r3.CPUPressure.Status != StatusUnavailable {
+		t.Fatalf("expected unavailable status and false deltas on tick 3, got cpu=%+v psi=%+v", r3.CPU, r3.CPUPressure)
+	}
+
+	// Tick 4: files recover with much higher values -> MUST become fresh recovery baseline (NOT compute spike delta against Tick 2 or 0!)
+	tickStep(time.Second)
+	populateFakeContainerCgroup(t, cgDir, 9_900_000, 10*1024*1024, "100000 100000\n", "67108864\n",
+		"8:48 rbytes=500 wbytes=500 rios=1 wios=1 dbytes=0 dios=0\n",
+		"some avg10=5.00 avg60=1.00 avg300=0.10 total=800000\nfull avg10=1.00 avg60=0.20 avg300=0.00 total=100000\n",
+	)
+	r4 := s.SampleOnce()[0]
+	if r4.CPU.HasValidDelta || r4.CPU.CoresConsumed != 0 || r4.CPUPressure.Some.HasValidDelta || r4.CPUPressure.Some.DeltaTotalUSec != 0 {
+		t.Fatalf("recovery tick 4 MUST reset baseline cleanly with zero spike, got cpu=%+v psi=%+v", r4.CPU, r4.CPUPressure)
+	}
+	if r4.IO.Devices[0].HasValidDelta || r4.IO.WriteBytesPerSec != 0 {
+		t.Fatalf("reappeared I/O device with smaller counter must reset baseline cleanly without negative delta, got io=%+v", r4.IO)
+	}
+
+	// Tick 5: subsequent valid tick computes delta accurately against Tick 4 recovery baseline (+100k usec = 0.1 cores)
+	tickStep(time.Second)
+	populateFakeContainerCgroup(t, cgDir, 10_000_000, 10*1024*1024, "100000 100000\n", "67108864\n",
+		"8:48 rbytes=1500 wbytes=2500 rios=2 wios=3 dbytes=0 dios=0\n",
+		"some avg10=5.00 avg60=1.00 avg300=0.10 total=850000\nfull avg10=1.00 avg60=0.20 avg300=0.00 total=100000\n",
+	)
+	r5 := s.SampleOnce()[0]
+	if !r5.CPU.HasValidDelta || r5.CPU.CoresConsumed < 0.099 || r5.CPU.CoresConsumed > 0.101 || r5.CPUPressure.Some.DeltaTotalUSec != 50000 {
+		t.Fatalf("post-recovery tick 5 should compute clean 0.10 cores and 50000 PSI delta, got cpu=%+v psi=%+v", r5.CPU, r5.CPUPressure)
+	}
+
+	// Operational MaxSamples bound check
+	capped := NewSampler(SamplerConfig{Enabled: true, RunID: "g2_cap", CgroupRoot: cgRoot, Interval: time.Second, MaxSamples: 2}, targets, &memSink{})
+	capped.SampleOnce()
+	capped.SampleOnce()
+	if over := capped.SampleOnce(); len(over) != 0 || !capped.SnapshotAccounting().StoppedBySampleLimit {
+		t.Fatalf("expected MaxSamples=2 to halt further emission cleanly, got over=%d acc=%+v", len(over), capped.SnapshotAccounting())
 	}
 }

@@ -315,8 +315,14 @@
           <select id="res-filter-pod" onchange="fetchResources()" class="text-xs px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
             <option value="">All Pods</option>
           </select>
+          <select id="res-filter-container" onchange="fetchResources()" class="text-xs px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700 max-w-[220px]">
+            <option value="">All Containers</option>
+          </select>
           <button onclick="fetchResources()" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Refresh</button>
         </div>
+      </div>
+      <div id="resources-stale-banner" class="hidden mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium">
+        Historical / Stale Resource Snapshots &mdash; displayed values reflect archived samples and may not represent live workload activity.
       </div>
       <div class="overflow-x-auto mt-4">
         <table class="w-full text-left text-xs">
@@ -720,7 +726,11 @@
       if (!sel) return;
       const prev = sel.value;
       const opts = [`<option value="">${escapeHtml(defaultLabel)}</option>`]
-        .concat((items || []).map(v => `<option value="${escapeHtml(v)}"${v === prev ? ' selected' : ''}>${escapeHtml(v)}</option>`));
+        .concat((items || []).map(v => {
+          const val = (typeof v === 'object' && v !== null) ? v.id : v;
+          const lbl = (typeof v === 'object' && v !== null) ? v.label : v;
+          return `<option value="${escapeHtml(val)}"${val === prev ? ' selected' : ''}>${escapeHtml(lbl)}</option>`;
+        }));
       sel.innerHTML = opts.join('');
     }
 
@@ -728,19 +738,28 @@
       try {
         const tenant = document.getElementById('res-filter-tenant')?.value || '';
         const pod = document.getElementById('res-filter-pod')?.value || '';
-        const params = new URLSearchParams({limit: '60'});
+        const cid = document.getElementById('res-filter-container')?.value || '';
+        const params = new URLSearchParams({limit: '100'});
         if (tenant) params.set('tenant', tenant);
         if (pod) params.set('pod', pod);
+        if (cid) params.set('container_id', cid);
         const res = await fetch('/api/resources?' + params.toString());
         if (!res.ok) return;
         const data = await res.json();
         updateFilterSelect('res-filter-tenant', data.tenants, 'All Tenants');
         updateFilterSelect('res-filter-pod', data.pods, 'All Pods');
+        updateFilterSelect('res-filter-container', data.containers, 'All Containers');
 
+        const banner = document.getElementById('resources-stale-banner');
         const tbody = document.getElementById('resources-body');
         if (!data.available || !Array.isArray(data.samples) || !data.samples.length) {
+          if (banner) banner.classList.add('hidden');
           tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-slate-400 font-sans">No resource telemetry samples recorded yet.</td></tr>';
           return;
+        }
+        if (banner) {
+          if (data.all_stale) banner.classList.remove('hidden');
+          else banner.classList.add('hidden');
         }
         // Show latest sample per container_id cleanly
         const latestByCid = new Map();
@@ -754,23 +773,51 @@
           const cpu = s.cpu || {};
           const mem = s.memory || {};
           const io = s.io || {};
-          const cpuQuota = cpu.unlimited_quota ? 'unlimited' : (cpu.quota_utilization_pct != null ? `${Number(cpu.quota_utilization_pct).toFixed(1)}% quota` : '-');
-          const cpuCell = cpu.status === 'available'
-            ? `${Number(cpu.cores_consumed || 0).toFixed(4)} cores (${cpuQuota}) &bull; thr=${cpu.nr_throttled || 0}`
-            : `<span class="text-amber-700">${escapeHtml(cpu.status || 'unavailable')}</span>`;
-          const memUsedMB = (Number(mem.current_bytes || 0) / 1048576).toFixed(2);
-          const memLimStr = mem.unlimited_max ? 'unlimited' : `${(Number(mem.max_bytes || 0) / 1048576).toFixed(0)} MiB`;
-          const memCell = mem.status === 'available'
-            ? `${memUsedMB} / ${memLimStr}`
-            : `<span class="text-amber-700">${escapeHtml(mem.status || 'unavailable')}</span>`;
-          const ioCell = io.status === 'available'
-            ? `R ${(Number(io.read_bytes_per_sec || 0) / 1024).toFixed(1)} KB/s | W ${(Number(io.write_bytes_per_sec || 0) / 1024).toFixed(1)} KB/s`
-            : `<span class="text-amber-700">${escapeHtml(io.status || 'unavailable')}</span>`;
+          const deltaLabel = s.delta_status || (s.is_delta_valid ? 'valid' : 'baseline');
+
+          let cpuCell;
+          if (cpu.status !== 'available') {
+            cpuCell = `<span class="text-amber-700">${escapeHtml(cpu.status || 'unavailable')}</span>`;
+          } else if (!cpu.has_valid_delta) {
+            cpuCell = `<span class="text-amber-700">unavailable (${escapeHtml(deltaLabel)})</span> &bull; thr=${cpu.nr_throttled || 0}`;
+          } else {
+            const cpuQuota = cpu.unlimited_quota ? 'unlimited' : (cpu.quota_utilization_pct != null ? `${Number(cpu.quota_utilization_pct).toFixed(1)}% quota` : 'N/A');
+            cpuCell = `${Number(cpu.cores_consumed).toFixed(4)} cores (${cpuQuota}) &bull; thr=${cpu.nr_throttled || 0}`;
+          }
+
+          let memCell;
+          if (mem.status !== 'available') {
+            memCell = `<span class="text-amber-700">${escapeHtml(mem.status || 'unavailable')}</span>`;
+          } else {
+            const memUsedMB = (Number(mem.current_bytes || 0) / 1048576).toFixed(2);
+            const memLimStr = mem.max_status !== 'available'
+              ? escapeHtml(mem.max_status || 'unavailable')
+              : (mem.unlimited_max ? 'unlimited' : `${(Number(mem.max_bytes || 0) / 1048576).toFixed(0)} MiB`);
+            memCell = `${memUsedMB} / ${memLimStr}`;
+          }
+
+          let ioCell;
+          if (io.status !== 'available') {
+            ioCell = `<span class="text-amber-700">${escapeHtml(io.status || 'unavailable')}</span>`;
+          } else if (!io.has_valid_delta) {
+            ioCell = `<span class="text-amber-700">rate unavailable (${escapeHtml(deltaLabel)})</span>`;
+          } else {
+            ioCell = `R ${(Number(io.read_bytes_per_sec) / 1024).toFixed(1)} KB/s | W ${(Number(io.write_bytes_per_sec) / 1024).toFixed(1)} KB/s`;
+          }
+
           const psiCell = `${fmtPsiPart('C', s.cpu_pressure)} &bull; ${fmtPsiPart('M', s.memory_pressure)} &bull; ${fmtPsiPart('I', s.io_pressure)}`;
-          const staleNote = !s.is_delta_valid ? 'baseline/reset' : 'delta-ok';
-          const badgeCls = (s.attribution_confidence === 'stale' || s.cpu?.status !== 'available')
-            ? 'bg-amber-100 text-amber-800 border-amber-200'
-            : 'bg-emerald-100 text-emerald-800 border-emerald-200';
+          const ageLabel = s.age_seconds != null ? `${Number(s.age_seconds).toFixed(0)}s` : '';
+          let statusPill = deltaLabel;
+          let badgeCls = 'bg-emerald-100 text-emerald-800 border-emerald-200';
+          if (s.is_stale) {
+            statusPill = `stale (${ageLabel})`;
+            badgeCls = 'bg-amber-100 text-amber-800 border-amber-200';
+          } else if (deltaLabel === 'reset' || deltaLabel === 'recovered' || deltaLabel === 'baseline' || !s.is_delta_valid) {
+            statusPill = deltaLabel === 'reset' ? 'counter_reset' : deltaLabel;
+            badgeCls = 'bg-slate-100 text-slate-700 border-slate-300';
+          } else if (deltaLabel === 'partial') {
+            badgeCls = 'bg-amber-50 text-amber-800 border-amber-200';
+          }
           return `
             <tr class="hover:bg-slate-50 transition">
               <td class="py-2.5 px-3">
@@ -781,7 +828,7 @@
               <td class="py-2.5 px-3">${memCell}</td>
               <td class="py-2.5 px-3">${ioCell}</td>
               <td class="py-2.5 px-3">${psiCell}</td>
-              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${escapeHtml(staleNote)} (${escapeHtml(formatTime(s.timestamp))})</span></td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${escapeHtml(statusPill)} (${escapeHtml(formatTime(s.timestamp))})</span></td>
             </tr>
           `;
         }).join('');
