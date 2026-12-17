@@ -1,0 +1,18 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: containerguard-g1
+nodes:
+  - role: control-plane
+    labels:
+      containerguard.io/node-role: control-plane
+      containerguard.io/lab: gate-g1
+  - role: worker
+    labels:
+      containerguard.io/node-role: worker
+      containerguard.io/lab: gate-g1
+      topology.kubernetes.io/zone: lab-az-1
+  - role: worker
+    labels:
+      containerguard.io/node-role: worker
+      containerguard.io/lab: gate-g1
+      topology.kubernetes.io/zone: lab-az-2

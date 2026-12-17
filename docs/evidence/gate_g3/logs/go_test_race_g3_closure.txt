@@ -1,0 +1,272 @@
+?   	cg-smoke-test	[no test files]
+?   	cg-smoke-test/cmd/cg-top	[no test files]
+=== RUN   TestValidateServerConfigEnforcesLoopbackOnlyAndAuth
+--- PASS: TestValidateServerConfigEnforcesLoopbackOnlyAndAuth (0.00s)
+=== RUN   TestWebReadOnlyRejectsMutationsAndAllowsReads
+--- PASS: TestWebReadOnlyRejectsMutationsAndAllowsReads (0.29s)
+=== RUN   TestWebOperatorAuthCSRFAllowlistAndDisabledDaemonControls
+--- PASS: TestWebOperatorAuthCSRFAllowlistAndDisabledDaemonControls (0.00s)
+=== RUN   TestWebSimulationCorrelationUsesContainerIDAndTimeWindow
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebSimulationCorrelationUsesContainerIDAndTimeWindow1200048746/001/evidence.db (k8s_schema=true, resource_table=true, corr_table=true)
+--- PASS: TestWebSimulationCorrelationUsesContainerIDAndTimeWindow (0.06s)
+=== RUN   TestWebAllowlistedBoundedQuery
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebAllowlistedBoundedQuery270134455/001/evidence.db (k8s_schema=true, resource_table=true, corr_table=true)
+--- PASS: TestWebAllowlistedBoundedQuery (0.06s)
+=== RUN   TestWebKubernetesMetadataAndTenantPreset
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebKubernetesMetadataAndTenantPreset524731503/001/k8s_evidence.db (k8s_schema=true, resource_table=true, corr_table=true)
+--- PASS: TestWebKubernetesMetadataAndTenantPreset (0.05s)
+=== RUN   TestWebResourceTelemetryAndFilters
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebResourceTelemetryAndFilters226051667/001/g2_res.db (k8s_schema=true, resource_table=true, corr_table=true)
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebResourceTelemetryAndFilters226051667/001/stale_res.db (k8s_schema=true, resource_table=true, corr_table=true)
+--- PASS: TestWebResourceTelemetryAndFilters (0.11s)
+=== RUN   TestWebCorrelationsEndpointAndPreset
+2026/12/17 11:34:05 [cg-web] Opened SQLite database in read-only WAL mode: /tmp/TestWebCorrelationsEndpointAndPreset2813613772/001/g3_corr.db (k8s_schema=true, resource_table=true, corr_table=true)
+--- PASS: TestWebCorrelationsEndpointAndPreset (0.06s)
+PASS
+ok  	cg-smoke-test/cmd/cg-web	1.684s
+=== RUN   TestStartupAuditLockPersistsAcrossReload
+2026/12/17 11:34:04 [policy] Loaded configuration from /tmp/TestStartupAuditLockPersistsAcrossReload2019621257/001/policy.yaml (1 rules configured)
+2026/12/17 11:34:04 [policy] Hot-reloading active rules and containment parameters...
+2026/12/17 11:34:04 [policy] Startup audit lock active: preserving mode=audit across reload
+--- PASS: TestStartupAuditLockPersistsAcrossReload (0.00s)
+=== RUN   TestDefaultAuditConfigRemainsLockedAcrossReloadWithoutCLIFlag
+2026/12/17 11:34:04 [policy] Loaded configuration from /tmp/TestDefaultAuditConfigRemainsLockedAcrossReloadWithoutCLIFlag2272439099/001/policy.yaml (1 rules configured)
+2026/12/17 11:34:04 [policy] Hot-reloading active rules and containment parameters...
+2026/12/17 11:34:04 [policy] Startup audit lock active: preserving mode=audit across reload
+--- PASS: TestDefaultAuditConfigRemainsLockedAcrossReloadWithoutCLIFlag (0.00s)
+=== RUN   TestLoadPolicyRejectsInvalidModeAndInvalidFile
+--- PASS: TestLoadPolicyRejectsInvalidModeAndInvalidFile (0.00s)
+=== RUN   TestPrepareExclusiveResourcePathsGuardsHistoricalEvidence
+--- PASS: TestPrepareExclusiveResourcePathsGuardsHistoricalEvidence (0.00s)
+PASS
+ok  	cg-smoke-test/cmd/containerguard	1.046s
+=== RUN   TestBPFCollectorStopAndDrainZeroLoss
+2026/12/17 11:34:04 [collector] ring buffer drained and consumer stopped gracefully
+--- PASS: TestBPFCollectorStopAndDrainZeroLoss (0.01s)
+=== RUN   TestBPFCollectorStopAndDrainBoundedTimeout
+2026/12/17 11:34:04 [collector] ring buffer consumer stopped gracefully
+--- PASS: TestBPFCollectorStopAndDrainBoundedTimeout (0.05s)
+PASS
+ok  	cg-smoke-test/internal/collector	1.097s
+=== RUN   TestContainerResolverAttribution
+2026/12/17 11:34:04 [resolver] container unmapped: container-al (cgroup 100 moved to stale cache)
+--- PASS: TestContainerResolverAttribution (0.00s)
+=== RUN   TestUnknownCgroupNeverClassifiedAsHost
+--- PASS: TestUnknownCgroupNeverClassifiedAsHost (0.00s)
+PASS
+ok  	cg-smoke-test/internal/container	1.036s
+=== RUN   TestCorrelationLabelledScenariosAndNegativeControls
+--- PASS: TestCorrelationLabelledScenariosAndNegativeControls (0.01s)
+=== RUN   TestCorrelationNegativeIdleAlertAndInsufficientTelemetry
+--- PASS: TestCorrelationNegativeIdleAlertAndInsufficientTelemetry (0.01s)
+=== RUN   TestCorrelationMultiSinkExclusiveAndSplitWrite
+--- PASS: TestCorrelationMultiSinkExclusiveAndSplitWrite (0.00s)
+=== RUN   TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow
+--- PASS: TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow (0.02s)
+PASS
+ok  	cg-smoke-test/internal/correlation	1.067s
+=== RUN   TestDetectionRules
+--- PASS: TestDetectionRules (0.00s)
+=== RUN   TestConfigureFromPolicy
+--- PASS: TestConfigureFromPolicy (0.00s)
+=== RUN   TestConfigureFromPolicyEmptyClearsRules
+--- PASS: TestConfigureFromPolicyEmptyClearsRules (0.00s)
+=== RUN   TestConfigureFromPolicyHonorsAllRuleFields
+--- PASS: TestConfigureFromPolicyHonorsAllRuleFields (0.00s)
+=== RUN   TestShippedYAMLAllSevenRulesPositiveAndNegative
+--- PASS: TestShippedYAMLAllSevenRulesPositiveAndNegative (0.01s)
+=== RUN   TestFalsePositiveEvaluationCorpus
+
+=== ContainerGuard False-Positive Benchmark (133-Event Corpus) ===
+Total Evaluated Events:  133
+Benign Events:          120 (FP: 0, TN: 120)
+Adversarial Events:     13 (TP: 13, FN: 0)
+False Positive Rate (FPR): 0.00%
+True Positive Rate (TPR):  100.00%
+Precision:                 1.0000
+Recall:                    1.0000
+F1-Score:                  1.0000
+===================================================================
+
+--- PASS: TestFalsePositiveEvaluationCorpus (0.00s)
+PASS
+ok  	cg-smoke-test/internal/detection	1.034s
+=== RUN   TestMultiSinkExporter
+--- PASS: TestMultiSinkExporter (0.00s)
+=== RUN   TestWebhookDispatch
+--- PASS: TestWebhookDispatch (0.03s)
+=== RUN   TestExportSingleWriterNoDuplicates
+--- PASS: TestExportSingleWriterNoDuplicates (0.07s)
+=== RUN   TestExportSurfacesWriteErrorsAndCountsFailures
+--- PASS: TestExportSurfacesWriteErrorsAndCountsFailures (0.06s)
+=== RUN   TestPrometheusNonLoopbackRejected
+--- PASS: TestPrometheusNonLoopbackRejected (0.00s)
+PASS
+ok  	cg-smoke-test/internal/export	1.205s
+=== RUN   TestK8sMultiWorkerMultiTenantLifecycleAndNoGuessing
+--- PASS: TestK8sMultiWorkerMultiTenantLifecycleAndNoGuessing (0.01s)
+=== RUN   TestDaemonSetNodeCgroupScopePreventsDuplicates
+--- PASS: TestDaemonSetNodeCgroupScopePreventsDuplicates (0.00s)
+=== RUN   TestHybridResolverPreservesDockerDetectionAndSQLitePersistence
+--- PASS: TestHybridResolverPreservesDockerDetectionAndSQLitePersistence (0.05s)
+=== RUN   TestK8sMetadataFreshnessOutageRecoveryAndMonotonicSync
+--- PASS: TestK8sMetadataFreshnessOutageRecoveryAndMonotonicSync (0.00s)
+=== RUN   TestK8sNestedSubCgroupCanonicalResolution
+--- PASS: TestK8sNestedSubCgroupCanonicalResolution (0.00s)
+=== RUN   TestTenantMapperExplicitPriorityAndNoNamespaceAssumption
+--- PASS: TestTenantMapperExplicitPriorityAndNoNamespaceAssumption (0.00s)
+=== RUN   TestParseCgroupPathVariants
+--- PASS: TestParseCgroupPathVariants (0.00s)
+=== RUN   TestScanCgroupTreeRealInodes
+--- PASS: TestScanCgroupTreeRealInodes (0.00s)
+PASS
+ok  	cg-smoke-test/internal/k8s	1.113s
+=== RUN   TestLineageStructuredKeyPIDReuseAndCrossContainer
+--- PASS: TestLineageStructuredKeyPIDReuseAndCrossContainer (0.00s)
+=== RUN   TestLineageCrossCgroupParentage
+--- PASS: TestLineageCrossCgroupParentage (0.00s)
+=== RUN   TestLineageCgroupMigration
+--- PASS: TestLineageCgroupMigration (0.00s)
+=== RUN   TestLineageAncestryChain
+--- PASS: TestLineageAncestryChain (0.00s)
+=== RUN   TestLineageMultithreadedExecConsistency
+--- PASS: TestLineageMultithreadedExecConsistency (0.00s)
+PASS
+ok  	cg-smoke-test/internal/lineage	1.022s
+=== RUN   TestMitigationActiveContainmentDisabledInCurrentStage
+--- PASS: TestMitigationActiveContainmentDisabledInCurrentStage (0.00s)
+=== RUN   TestMitigationAuditMode
+--- PASS: TestMitigationAuditMode (0.00s)
+=== RUN   TestMitigationFailClosedNonEnforceModes
+--- PASS: TestMitigationFailClosedNonEnforceModes (0.00s)
+=== RUN   TestMitigationPIDNamespaceTranslation
+--- PASS: TestMitigationPIDNamespaceTranslation (0.00s)
+=== RUN   TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill
+--- PASS: TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill (0.00s)
+=== RUN   TestMitigationBoottimeOffsetPreventsCollision
+--- PASS: TestMitigationBoottimeOffsetPreventsCollision (0.00s)
+=== RUN   TestMitigationPidfdUsedAndTOCTOUCaught
+--- PASS: TestMitigationPidfdUsedAndTOCTOUCaught (0.00s)
+=== RUN   TestMitigationPIDCollisionReuseAndCgroupReplacementRejected
+=== RUN   TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/start_time_mismatch_pid_reuse
+=== RUN   TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/comm_mismatch_collision
+=== RUN   TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/exited_process_never_triggers_alternative_cgroup_kill
+=== RUN   TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/cgroup_replaced_inode_mismatch_rejected
+--- PASS: TestMitigationPIDCollisionReuseAndCgroupReplacementRejected (0.00s)
+    --- PASS: TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/start_time_mismatch_pid_reuse (0.00s)
+    --- PASS: TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/comm_mismatch_collision (0.00s)
+    --- PASS: TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/exited_process_never_triggers_alternative_cgroup_kill (0.00s)
+    --- PASS: TestMitigationPIDCollisionReuseAndCgroupReplacementRejected/cgroup_replaced_inode_mismatch_rejected (0.00s)
+=== RUN   TestMitigationDenyUnresolvedStaleAndNonAllowlisted
+--- PASS: TestMitigationDenyUnresolvedStaleAndNonAllowlisted (0.00s)
+=== RUN   TestMitigationHostGuardrail
+--- PASS: TestMitigationHostGuardrail (0.00s)
+PASS
+ok  	cg-smoke-test/internal/mitigation	1.033s
+=== RUN   TestHexEndpointParsing
+--- PASS: TestHexEndpointParsing (0.00s)
+=== RUN   TestNetworkCorrelatorMock
+--- PASS: TestNetworkCorrelatorMock (0.00s)
+=== RUN   TestShortLivedProcessNetworkRaceFallback
+--- PASS: TestShortLivedProcessNetworkRaceFallback (0.00s)
+PASS
+ok  	cg-smoke-test/internal/network	1.022s
+=== RUN   TestAttributionRaceResolution
+--- PASS: TestAttributionRaceResolution (0.05s)
+=== RUN   TestAttributionTTLExpiration
+--- PASS: TestAttributionTTLExpiration (0.05s)
+=== RUN   TestSequenceGapDetection
+--- PASS: TestSequenceGapDetection (0.00s)
+=== RUN   TestAttributionBufferStopAndDrainPendingEvents
+--- PASS: TestAttributionBufferStopAndDrainPendingEvents (0.00s)
+PASS
+ok  	cg-smoke-test/internal/pipeline	1.131s
+=== RUN   TestPolicyDefaultConfigIsAuditOnly
+--- PASS: TestPolicyDefaultConfigIsAuditOnly (0.00s)
+=== RUN   TestShippedConfigIsAuditOnlyAndValid
+--- PASS: TestShippedConfigIsAuditOnlyAndValid (0.01s)
+=== RUN   TestPolicyLoadAndValidate
+--- PASS: TestPolicyLoadAndValidate (0.00s)
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/invalid_mode
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/uppercase_mode
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/invalid_default_action
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/negative_cooldown
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/enforce_without_allowlist
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/enforce_with_host_allowlist
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/enforce_with_wildcard_allowlist
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/invalid_rule_severity
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/invalid_rule_action
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/duplicate_rule_id
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/enabled_rule_no_conditions
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/prometheus_wildcard_bind
+=== RUN   TestPolicyValidateStrictEnumsAndAllowlist/prometheus_non_local_bind
+--- PASS: TestPolicyValidateStrictEnumsAndAllowlist (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/invalid_mode (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/uppercase_mode (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/invalid_default_action (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/negative_cooldown (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/enforce_without_allowlist (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/enforce_with_host_allowlist (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/enforce_with_wildcard_allowlist (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/invalid_rule_severity (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/invalid_rule_action (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/duplicate_rule_id (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/enabled_rule_no_conditions (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/prometheus_wildcard_bind (0.00s)
+    --- PASS: TestPolicyValidateStrictEnumsAndAllowlist/prometheus_non_local_bind (0.00s)
+=== RUN   TestPolicyDynamicReloadAndInvalidRetention
+--- PASS: TestPolicyDynamicReloadAndInvalidRetention (0.00s)
+PASS
+ok  	cg-smoke-test/internal/policy	1.032s
+=== RUN   TestValidateEligibilityPerDomainIndependentOfGlobalFlag
+--- PASS: TestValidateEligibilityPerDomainIndependentOfGlobalFlag (0.00s)
+=== RUN   TestParseCPUStatMaxAndWeight
+--- PASS: TestParseCPUStatMaxAndWeight (0.00s)
+=== RUN   TestParseIOStatAndIOMax
+--- PASS: TestParseIOStatAndIOMax (0.00s)
+=== RUN   TestParsePSIDistinguishesZeroFromUnsupported
+--- PASS: TestParsePSIDistinguishesZeroFromUnsupported (0.00s)
+=== RUN   TestParseMalformedAndNonFiniteInputsRejected
+--- PASS: TestParseMalformedAndNonFiniteInputsRejected (0.00s)
+=== RUN   TestSamplerRatesQuotaUnlimitedCounterResetMissingPSIAndDeduplication
+--- PASS: TestSamplerRatesQuotaUnlimitedCounterResetMissingPSIAndDeduplication (0.01s)
+=== RUN   TestSamplerStopsCleanlyOnContextCancel
+--- PASS: TestSamplerStopsCleanlyOnContextCancel (0.05s)
+=== RUN   TestSamplerValidUnavailableValidRecoveryAndMaxSamples
+2026/12/17 11:34:05 [resource] Operational cap max_samples=2 reached; halting resource sampler without altering prior evidence
+--- PASS: TestSamplerValidUnavailableValidRecoveryAndMaxSamples (0.01s)
+PASS
+ok  	cg-smoke-test/internal/resource	1.122s
+=== RUN   TestSessionInspectorMock
+--- PASS: TestSessionInspectorMock (0.00s)
+=== RUN   TestSessionInspectorNonInteractive
+--- PASS: TestSessionInspectorNonInteractive (0.00s)
+=== RUN   TestShortLivedProcessRaceFallback
+--- PASS: TestShortLivedProcessRaceFallback (0.00s)
+PASS
+ok  	cg-smoke-test/internal/session	1.050s
+=== RUN   TestResourceMultiSinkDuplicateCollisionFailureConsistencyAndWALContention
+--- PASS: TestResourceMultiSinkDuplicateCollisionFailureConsistencyAndWALContention (0.24s)
+=== RUN   TestSplitWriteAfterSQLiteInvalidatesRunAndShutdownTimeoutRejects
+--- PASS: TestSplitWriteAfterSQLiteInvalidatesRunAndShutdownTimeoutRejects (0.05s)
+=== RUN   TestValidateRunIDAndExclusiveRunDir
+--- PASS: TestValidateRunIDAndExclusiveRunDir (0.00s)
+=== RUN   TestSQLiteStorage
+--- PASS: TestSQLiteStorage (0.06s)
+PASS
+ok  	cg-smoke-test/internal/storage	1.418s
+=== RUN   TestDecodeRawExecEventWithLeaderAndFlags
+--- PASS: TestDecodeRawExecEventWithLeaderAndFlags (0.00s)
+=== RUN   TestProcessIdentityDecoupling
+--- PASS: TestProcessIdentityDecoupling (0.00s)
+=== RUN   TestSequenceTrackerWatermarkAndReordering
+--- PASS: TestSequenceTrackerWatermarkAndReordering (0.00s)
+=== RUN   TestConcurrentSequenceStress
+--- PASS: TestConcurrentSequenceStress (0.00s)
+PASS
+ok  	cg-smoke-test/internal/telemetry	1.019s
+=== RUN   TestLiveMonitorRender
+--- PASS: TestLiveMonitorRender (0.00s)
+PASS
+ok  	cg-smoke-test/internal/tui	1.019s

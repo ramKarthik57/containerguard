@@ -168,3 +168,56 @@ func TestSequenceGapDetection(t *testing.T) {
 		t.Errorf("expected 4 sequence gaps detected, got %d", snap.SequenceGapsDetected)
 	}
 }
+
+func TestAttributionBufferStopAndDrainPendingEvents(t *testing.T) {
+	resolver := container.NewContainerResolver(nil)
+	resolver.SetHostRootCgroup(1)
+
+	accounting := &telemetry.TelemetryAccounting{}
+	// Intentionally make OutputChannelSize smaller than pending batch to verify backpressured flush does not drop events.
+	cfg := Config{
+		MaxPendingCapacity: 100,
+		PendingTTL:         10 * time.Second,
+		ReconcileInterval:  50 * time.Millisecond,
+		OutputChannelSize:  5,
+	}
+	buffer := NewAttributionBuffer(cfg, resolver, accounting)
+	ingester := NewIngester(buffer, accounting)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go buffer.Run(ctx)
+
+	const totalPending = 30
+	for i := uint64(1); i <= totalPending; i++ {
+		raw := make([]byte, telemetry.RawExecEventSize)
+		binary.LittleEndian.PutUint64(raw[0:8], i*100)
+		binary.LittleEndian.PutUint64(raw[8:16], 900+i) // unmapped cgroup -> stays PENDING
+		binary.LittleEndian.PutUint64(raw[24:32], i)
+		if _, err := ingester.ProcessRawSample(ctx, raw); err != nil {
+			t.Fatalf("ProcessRawSample %d failed: %v", i, err)
+		}
+	}
+
+	if depth := accounting.Snapshot().CurrentPendingQueueDepth; depth != totalPending {
+		t.Fatalf("expected %d pending events before shutdown, got %d", totalPending, depth)
+	}
+
+	cancel()
+	go func() {
+		ingester.Flush()
+		buffer.StopAndDrain(2 * time.Second)
+	}()
+
+	var drained []*telemetry.SecurityEvent
+	for ev := range buffer.Output() {
+		drained = append(drained, ev)
+	}
+
+	if len(drained) != totalPending {
+		t.Fatalf("expected %d pending events drained without drop, got %d", totalPending, len(drained))
+	}
+	snap := accounting.Snapshot()
+	if snap.CurrentPendingQueueDepth != 0 || snap.QueueOverflows != 0 || snap.AttributionUnresolved != totalPending {
+		t.Fatalf("unexpected pending drain metrics: %+v", snap)
+	}
+}

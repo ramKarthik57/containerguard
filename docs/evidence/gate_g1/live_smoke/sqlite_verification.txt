@@ -1,0 +1,24 @@
+ok
+=== TABLE COUNTS ===
+events|195
+alerts|13
+mitigations|13
+=== STATE BREAKDOWN ===
+HOST_CONFIRMED|143
+RESOLVED|51
+UNRESOLVED|1
+=== KUBERNETES GROUND TRUTH ROWS ===
+seq_num  filename                 runtime     node_name                        namespace        pod_name           pod_uid                               tenant         state   
+-------  -----------------------  ----------  -------------------------------  ---------------  -----------------  ------------------------------------  -------------  --------
+34       /tmp/gt_cp_canary.sh     containerd  containerguard-g1-control-plane  cg-tenant-alpha  cp-canary          51fad719-0d34-43bf-b899-1c051c459c4c  alpha-corp     RESOLVED
+41       /tmp/gt_w1_alpha_a.sh    containerd  containerguard-g1-worker         cg-tenant-alpha  alpha-worker1-a    c51e7d3d-9748-4788-9c9b-7140486fea84  alpha-corp     RESOLVED
+48       /tmp/gt_w1_alpha_b.sh    containerd  containerguard-g1-worker         cg-tenant-alpha  alpha-worker1-b    a63033fd-eabd-4f5d-af91-384200e6305c  alpha-corp     RESOLVED
+55       /tmp/gt_w2_beta.sh       containerd  containerguard-g1-worker2        cg-tenant-beta   beta-worker2-a     0960f124-adab-42f2-afe7-1ff982ba6493  beta-payments  RESOLVED
+62       /tmp/gt_w2_unmapped.sh   containerd  containerguard-g1-worker2        cg-unmapped-lab  unmapped-workload  48ffbac1-6815-46d2-a5fb-fdd4c9cf0166  UNMAPPED       RESOLVED
+203      /tmp/gt_w1_recreated.sh  containerd  containerguard-g1-worker         cg-tenant-alpha  alpha-worker1-a    4405b748-0ad3-4cd5-8350-090f9a15a4ff  alpha-corp     RESOLVED
+=== DOCKER BASELINE ROW ===
+seq_num  filename         runtime  container_name  container_id                                                      state   
+-------  ---------------  -------  --------------  ----------------------------------------------------------------  --------
+125      /bin/sleep       docker   cg-test-a       52274ed23949ef8d90dd8858fb88b4fa81e3259e48b308cbc1c50be365c83894  RESOLVED
+207      /proc/self/fd/6  docker   cg-test-a       52274ed23949ef8d90dd8858fb88b4fa81e3259e48b308cbc1c50be365c83894  RESOLVED
+209      /bin/uname       docker   cg-test-a       52274ed23949ef8d90dd8858fb88b4fa81e3259e48b308cbc1c50be365c83894  RESOLVED

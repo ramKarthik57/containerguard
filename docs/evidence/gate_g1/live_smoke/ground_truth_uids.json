@@ -1,0 +1,8 @@
+{
+  "cp-canary": {"namespace": "cg-tenant-alpha", "node": "containerguard-g1-control-plane", "tenant": "alpha-corp", "uid": "51fad719-0d34-43bf-b899-1c051c459c4c", "exec": "/tmp/gt_cp_canary.sh"},
+  "alpha-worker1-a-orig": {"namespace": "cg-tenant-alpha", "node": "containerguard-g1-worker", "tenant": "alpha-corp", "uid": "c51e7d3d-9748-4788-9c9b-7140486fea84", "exec": "/tmp/gt_w1_alpha_a.sh"},
+  "alpha-worker1-b": {"namespace": "cg-tenant-alpha", "node": "containerguard-g1-worker", "tenant": "alpha-corp", "uid": "a63033fd-eabd-4f5d-af91-384200e6305c", "exec": "/tmp/gt_w1_alpha_b.sh"},
+  "beta-worker2-a": {"namespace": "cg-tenant-beta", "node": "containerguard-g1-worker2", "tenant": "beta-payments", "uid": "0960f124-adab-42f2-afe7-1ff982ba6493", "exec": "/tmp/gt_w2_beta.sh"},
+  "unmapped-workload": {"namespace": "cg-unmapped-lab", "node": "containerguard-g1-worker2", "tenant": "UNMAPPED", "uid": "48ffbac1-6815-46d2-a5fb-fdd4c9cf0166", "exec": "/tmp/gt_w2_unmapped.sh"},
+  "alpha-worker1-a-recreated": {"namespace": "cg-tenant-alpha", "node": "containerguard-g1-worker", "tenant": "alpha-corp", "uid": "4405b748-0ad3-4cd5-8350-090f9a15a4ff", "exec": "/tmp/gt_w1_recreated.sh"}
+}

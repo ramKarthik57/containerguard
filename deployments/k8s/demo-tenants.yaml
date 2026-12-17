@@ -1,0 +1,155 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cg-tenant-alpha
+  labels:
+    containerguard.io/lab: gate-g1
+    containerguard.io/tenant: alpha-corp
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cg-tenant-beta
+  labels:
+    containerguard.io/lab: gate-g1
+    containerguard.io/tenant: beta-payments
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cg-unmapped-lab
+  labels:
+    containerguard.io/lab: gate-g1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: alpha-worker1-a
+  namespace: cg-tenant-alpha
+  labels:
+    app: alpha-api
+    containerguard.io/tenant: alpha-corp
+    containerguard.io/disposable: "true"
+spec:
+  nodeSelector:
+    topology.kubernetes.io/zone: lab-az-1
+  restartPolicy: Never
+  containers:
+    - name: api
+      image: busybox:latest
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 600"]
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: alpha-worker1-b
+  namespace: cg-tenant-alpha
+  labels:
+    app: alpha-cache
+    containerguard.io/tenant: alpha-corp
+    containerguard.io/disposable: "true"
+spec:
+  nodeSelector:
+    topology.kubernetes.io/zone: lab-az-1
+  restartPolicy: Never
+  containers:
+    - name: cache
+      image: busybox:latest
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 600"]
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: beta-worker2-a
+  namespace: cg-tenant-beta
+  labels:
+    app: beta-ledger
+    containerguard.io/tenant: beta-payments
+    containerguard.io/disposable: "true"
+spec:
+  nodeSelector:
+    topology.kubernetes.io/zone: lab-az-2
+  restartPolicy: Never
+  containers:
+    - name: ledger
+      image: busybox:latest
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 600"]
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cp-canary
+  namespace: cg-tenant-alpha
+  labels:
+    app: cp-canary
+    containerguard.io/tenant: alpha-corp
+    containerguard.io/disposable: "true"
+spec:
+  nodeSelector:
+    containerguard.io/node-role: control-plane
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  restartPolicy: Never
+  containers:
+    - name: canary
+      image: busybox:latest
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 600"]
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unmapped-workload
+  namespace: cg-unmapped-lab
+  labels:
+    app: unmapped-test
+    containerguard.io/disposable: "true"
+spec:
+  nodeSelector:
+    topology.kubernetes.io/zone: lab-az-2
+  restartPolicy: Never
+  containers:
+    - name: runner
+      image: busybox:latest
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 600"]
+      resources:
+        requests:
+          cpu: "25m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"

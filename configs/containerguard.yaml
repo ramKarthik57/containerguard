@@ -9,9 +9,11 @@ daemon:
 
 mitigation:
   enabled: true
-  mode: "enforce" # "audit" (log only) or "enforce" (active response)
+  mode: "audit" # Safe default: "audit" (log only). "enforce" requires explicit allowed_targets opt-in.
   default_action: "alert" # alert, kill, freeze, quarantine
   cooldown: 5s
+  allow_cgroup_kill_escalation: false
+  allowed_targets: []
 
 export:
   jsonl:
@@ -23,7 +25,7 @@ export:
     path: "docs/evidence/containerguard_evidence.db"
   prometheus:
     enabled: true
-    listen_addr: ":9115"
+    listen_addr: "127.0.0.1:9115"
     path: "/metrics"
   webhook:
     enabled: false

@@ -13,11 +13,12 @@ import (
 type AttributionState string
 
 const (
-	AttributionPending       AttributionState = "PENDING"
-	AttributionResolved      AttributionState = "RESOLVED"
-	AttributionUnresolved    AttributionState = "UNRESOLVED"
-	AttributionStaleMapping  AttributionState = "STALE_MAPPING"
-	AttributionHostConfirmed AttributionState = "HOST_CONFIRMED"
+	AttributionPending             AttributionState = "PENDING"
+	AttributionResolved            AttributionState = "RESOLVED"
+	AttributionUnresolved          AttributionState = "UNRESOLVED"
+	AttributionStaleMapping        AttributionState = "STALE_MAPPING"
+	AttributionHostConfirmed       AttributionState = "HOST_CONFIRMED"
+	AttributionFilteredForeignNode AttributionState = "FILTERED_FOREIGN_NODE"
 )
 
 // Event flags from kernel eBPF probe.
@@ -130,6 +131,16 @@ type SecurityEvent struct {
 	ContainerName            string           `json:"container_name,omitempty"`
 	Image                    string           `json:"image,omitempty"`
 	CgroupPath               string           `json:"cgroup_path,omitempty"`
+	Runtime                  string           `json:"runtime,omitempty"`
+	NodeName                 string           `json:"node_name,omitempty"`
+	Namespace                string           `json:"namespace,omitempty"`
+	PodName                  string           `json:"pod_name,omitempty"`
+	PodUID                   string           `json:"pod_uid,omitempty"`
+	Tenant                   string           `json:"tenant,omitempty"`
+	TenantSource             string           `json:"tenant_source,omitempty"`
+	AttributionSource        string           `json:"attribution_source,omitempty"`
+	AttributionConfidence    string           `json:"attribution_confidence,omitempty"`
+	AttributionNote          string           `json:"attribution_note,omitempty"`
 	PendingRetries           int              `json:"pending_retries,omitempty"`
 }
 
@@ -392,11 +403,15 @@ type TelemetryAccounting struct {
 	AttributionUnresolved         atomic.Uint64 // Cumulative events remaining unmapped/expired
 	AttributionStale              atomic.Uint64 // Cumulative events resolved via tombstone
 	AttributionHost               atomic.Uint64 // Cumulative host-confirmed events
+	AttributionFilteredForeign    atomic.Uint64 // Cumulative events filtered by node-cgroup scope on shared kernel
 	QueueOverflows                atomic.Uint64
 	SequenceGapsDetected          atomic.Uint64
 	ReorderedEvents               atomic.Uint64
 	EventsProcessed               atomic.Uint64
 	ProcessingFailures            atomic.Uint64
+	PersistenceAttempted          atomic.Uint64
+	PersistenceSucceeded          atomic.Uint64
+	PersistenceFailed             atomic.Uint64
 
 	// Kernel-side metrics read from BPF maps
 	KernelHookInvocations  atomic.Uint64
@@ -422,11 +437,15 @@ type MetricsSnapshot struct {
 	AttributionUnresolved         uint64    `json:"attribution_unresolved"`
 	AttributionStale              uint64    `json:"attribution_stale_mapping"`
 	AttributionHost               uint64    `json:"attribution_host_confirmed"`
+	AttributionFilteredForeign    uint64    `json:"attribution_filtered_foreign_node"`
 	QueueOverflows                uint64    `json:"userspace_queue_overflows"`
 	SequenceGapsDetected          uint64    `json:"sequence_gaps_detected"`
 	ReorderedEvents               uint64    `json:"reordered_events"`
 	EventsProcessed               uint64    `json:"events_processed"`
 	ProcessingFailures            uint64    `json:"processing_failures"`
+	PersistenceAttempted          uint64    `json:"persistence_attempted"`
+	PersistenceSucceeded          uint64    `json:"persistence_succeeded"`
+	PersistenceFailed             uint64    `json:"persistence_failed"`
 	KernelDropRatePercent         float64   `json:"kernel_drop_rate_pct"`
 	UserspaceLossCount            uint64    `json:"userspace_loss_count"`
 }
@@ -464,11 +483,15 @@ func (t *TelemetryAccounting) Snapshot() MetricsSnapshot {
 		AttributionUnresolved:         t.AttributionUnresolved.Load(),
 		AttributionStale:              t.AttributionStale.Load(),
 		AttributionHost:               t.AttributionHost.Load(),
+		AttributionFilteredForeign:    t.AttributionFilteredForeign.Load(),
 		QueueOverflows:                t.QueueOverflows.Load(),
 		SequenceGapsDetected:          t.SequenceGapsDetected.Load(),
 		ReorderedEvents:               t.ReorderedEvents.Load(),
 		EventsProcessed:               t.EventsProcessed.Load(),
 		ProcessingFailures:            t.ProcessingFailures.Load(),
+		PersistenceAttempted:          t.PersistenceAttempted.Load(),
+		PersistenceSucceeded:          t.PersistenceSucceeded.Load(),
+		PersistenceFailed:             t.PersistenceFailed.Load(),
 		KernelDropRatePercent:         dropRate,
 		UserspaceLossCount:            lossCount,
 	}

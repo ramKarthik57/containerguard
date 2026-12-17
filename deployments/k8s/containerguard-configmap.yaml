@@ -1,0 +1,124 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: containerguard-config
+  namespace: containerguard-system
+data:
+  containerguard.yaml: |
+    version: "v2"
+    daemon:
+      metrics_interval: 5s
+      pending_ttl: 2s
+      ringbuf_size_kb: 16384
+      log_level: "info"
+    mitigation:
+      enabled: true
+      mode: "audit"
+      default_action: "alert"
+      cooldown: 5s
+      allow_cgroup_kill_escalation: false
+      allowed_targets: []
+    kubernetes:
+      enabled: true
+      in_cluster: true
+      cluster_name: "containerguard-g1"
+      node_cgroup_scope: true
+      cgroup_root: "/sys/fs/cgroup"
+      sync_interval: 2s
+      metadata_ttl: 15s
+      ignore_external_clusters: true
+      allow_pod_label_fallback: false
+      tenant_pod_label_keys:
+        - "containerguard.io/tenant"
+        - "tenant.containerguard.io/name"
+      tenant_namespace_label_keys:
+        - "containerguard.io/tenant"
+        - "tenant.containerguard.io/name"
+      tenant_namespace_map:
+        kube-system: "cluster-system"
+        local-path-storage: "cluster-storage"
+    export:
+      jsonl:
+        events_log: "/var/lib/containerguard/evidence/events.jsonl"
+        alerts_log: "/var/lib/containerguard/evidence/alerts.jsonl"
+        mitigations_log: "/var/lib/containerguard/evidence/mitigations.jsonl"
+      sqlite:
+        enabled: true
+        path: "/var/lib/containerguard/evidence/containerguard_evidence.db"
+      prometheus:
+        enabled: true
+        listen_addr: "127.0.0.1:9115"
+        path: "/metrics"
+      webhook:
+        enabled: false
+    rules:
+      - id: "CG-RULE-001"
+        name: "Privileged Container Breakout Utility"
+        description: "Detects execution of container breakout binaries inside attributed containers/pods."
+        severity: "CRITICAL"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1611", "T1068"]
+        conditions:
+          container_only: true
+          match_binaries: ["nsenter", "unshare", "capsh", "chroot", "modprobe", "insmod"]
+      - id: "CG-RULE-002"
+        name: "Execution from Container Writable Directory"
+        description: "Detects payload execution from mutable temporary/shm/var paths."
+        severity: "HIGH"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1059", "T1204"]
+        conditions:
+          container_only: true
+          path_prefixes: ["/tmp/", "/var/tmp/", "/dev/shm/"]
+      - id: "CG-RULE-003"
+        name: "Interactive Shell Ingress"
+        description: "Detects interactive shell invocations inside containers/pods."
+        severity: "MEDIUM"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1059.004"]
+        conditions:
+          container_only: true
+          match_binaries: ["/bin/sh", "/bin/bash", "ash", "dash"]
+      - id: "CG-RULE-004"
+        name: "Fileless / Anonymous FD Execution"
+        description: "Detects execveat with AT_EMPTY_PATH or memfd execution."
+        severity: "CRITICAL"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1620", "T1055"]
+        conditions:
+          container_only: true
+          require_empty_path_flag: true
+      - id: "CG-RULE-005"
+        name: "Container Privilege Escalation (Setuid)"
+        description: "Detects UID -> EUID=0 transitions."
+        severity: "HIGH"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1548.001"]
+        conditions:
+          container_only: true
+          require_setuid_flag: true
+      - id: "CG-RULE-006"
+        name: "Network & Cluster Reconnaissance Tool"
+        description: "Detects reconnaissance tools inside workloads."
+        severity: "HIGH"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1016", "T1046"]
+        conditions:
+          container_only: true
+          match_binaries: ["nmap", "masscan", "netcat", "nc", "ncat", "socat", "tcpdump"]
+      - id: "CG-RULE-007"
+        name: "Defense Evasion & Log Tampering"
+        description: "Detects history clearing or security control manipulation."
+        severity: "HIGH"
+        enabled: true
+        mitigation_action: "alert"
+        mitre_attack: ["T1070"]
+        conditions:
+          container_only: true
+          match_binaries: ["shred"]

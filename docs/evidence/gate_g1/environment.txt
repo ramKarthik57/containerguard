@@ -1,0 +1,53 @@
+=== UNAME ===
+Linux LAPTOP-6M028ULJ 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 GNU/Linux
+=== CPU / MEM ===
+16
+               total        used        free      shared  buff/cache   available
+Mem:            7639        3146         291          57        4449        4493
+Swap:           2048          33        2014
+=== CGROUP ===
+cgroup2fs
+=== VERSIONS ===
+go version go1.26.8 linux/amd64
+kind v0.27.0 go1.23.6 linux/amd64
+Client Version: v1.32.2
+Kustomize Version: v5.5.0
+[sudo: authenticate] Password: 
+ServerVersion=29.9.3 CgroupDriver=systemd CgroupVersion=2
+=== KIND CLUSTERS ===
+containerguard-g1
+temporalguard-lab
+=== NODES & BOOT IDS ===
+NAME                              STATUS   BOOT_ID                                RUNTIME              KERNEL
+containerguard-g1-control-plane   True     f0391710-d66f-4bc1-994c-fa1035e52a3f   containerd://2.0.2   6.18.58.1-microsoft-standard-WSL2
+containerguard-g1-worker          True     f0391710-d66f-4bc1-994c-fa1035e52a3f   containerd://2.0.2   6.18.58.1-microsoft-standard-WSL2
+containerguard-g1-worker2         True     f0391710-d66f-4bc1-994c-fa1035e52a3f   containerd://2.0.2   6.18.58.1-microsoft-standard-WSL2
+=== PODS ===
+NAMESPACE            NAME                                                      READY   STATUS    RESTARTS   AGE     IP           NODE                              NOMINATED NODE   READINESS GATES
+cg-tenant-alpha      alpha-worker1-a                                           1/1     Running   0          46s     10.244.1.6   containerguard-g1-worker          <none>           <none>
+cg-tenant-alpha      alpha-worker1-b                                           1/1     Running   0          3m57s   10.244.1.2   containerguard-g1-worker          <none>           <none>
+cg-tenant-alpha      cp-canary                                                 1/1     Running   0          3m57s   10.244.0.5   containerguard-g1-control-plane   <none>           <none>
+cg-tenant-beta       beta-worker2-a                                            1/1     Running   0          3m57s   10.244.2.2   containerguard-g1-worker2         <none>           <none>
+cg-unmapped-lab      unmapped-workload                                         1/1     Running   0          3m57s   10.244.2.3   containerguard-g1-worker2         <none>           <none>
+kube-system          coredns-668d6bf9bc-2fgxb                                  1/1     Running   0          16m     10.244.0.4   containerguard-g1-control-plane   <none>           <none>
+kube-system          coredns-668d6bf9bc-qwv85                                  1/1     Running   0          16m     10.244.0.3   containerguard-g1-control-plane   <none>           <none>
+kube-system          etcd-containerguard-g1-control-plane                      1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+kube-system          kindnet-blzmk                                             1/1     Running   0          16m     172.18.0.7   containerguard-g1-worker2         <none>           <none>
+kube-system          kindnet-fm49s                                             1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+kube-system          kindnet-pzgvl                                             1/1     Running   0          16m     172.18.0.5   containerguard-g1-worker          <none>           <none>
+kube-system          kube-apiserver-containerguard-g1-control-plane            1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+kube-system          kube-controller-manager-containerguard-g1-control-plane   1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+kube-system          kube-proxy-f2x6j                                          1/1     Running   0          16m     172.18.0.5   containerguard-g1-worker          <none>           <none>
+kube-system          kube-proxy-jt4hq                                          1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+kube-system          kube-proxy-tzp6c                                          1/1     Running   0          16m     172.18.0.7   containerguard-g1-worker2         <none>           <none>
+kube-system          kube-scheduler-containerguard-g1-control-plane            1/1     Running   0          16m     172.18.0.6   containerguard-g1-control-plane   <none>           <none>
+local-path-storage   local-path-provisioner-7dc846544d-mq585                   1/1     Running   0          16m     10.244.0.2   containerguard-g1-control-plane   <none>           <none>
+=== DOCKER PS ===
+containerguard-g1-control-plane	f226345927d7	Up 16 minutes
+containerguard-g1-worker	f226345927d7	Up 16 minutes
+containerguard-g1-worker2	f226345927d7	Up 16 minutes
+temporalguard-lab-control-plane	kindest/node:v1.32.2	Up About an hour
+temporalguard-lab-worker	kindest/node:v1.32.2	Up About an hour
+temporalguard-lab-worker2	kindest/node:v1.32.2	Up About an hour
+cg-test-b-event-test	busybox:latest	Up About an hour
+cg-test-a	busybox:latest	Up About an hour

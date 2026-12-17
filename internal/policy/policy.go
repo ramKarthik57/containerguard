@@ -2,8 +2,10 @@ package policy
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,17 +23,50 @@ type DaemonConfig struct {
 
 // MitigationConfig defines active response parameters.
 type MitigationConfig struct {
-	Enabled       bool          `yaml:"enabled"`
-	Mode          string        `yaml:"mode"`           // "audit" or "enforce"
-	DefaultAction string        `yaml:"default_action"` // "alert", "kill", "freeze", "quarantine"
-	Cooldown      time.Duration `yaml:"cooldown"`
+	Enabled                   bool          `yaml:"enabled"`
+	Mode                      string        `yaml:"mode"`           // "audit" or "enforce"
+	DefaultAction             string        `yaml:"default_action"` // "alert", "kill", "freeze", "quarantine"
+	Cooldown                  time.Duration `yaml:"cooldown"`
+	AllowCgroupKillEscalation bool          `yaml:"allow_cgroup_kill_escalation"` // explicit opt-in required for cgroup.kill escalation
+	AllowedTargets            []string      `yaml:"allowed_targets"`              // explicit allowlist of container names/IDs
 }
 
 // JSONLExportConfig defines paths for JSON lines storage.
 type JSONLExportConfig struct {
-	EventsLog      string `yaml:"events_log"`
-	AlertsLog      string `yaml:"alerts_log"`
-	MitigationsLog string `yaml:"mitigations_log"`
+	EventsLog       string `yaml:"events_log"`
+	AlertsLog       string `yaml:"alerts_log"`
+	MitigationsLog  string `yaml:"mitigations_log"`
+	ResourcesLog    string `yaml:"resources_log"`
+	CorrelationsLog string `yaml:"correlations_log"`
+}
+
+// ResourceConfig configures bounded, read-only cgroup v2 CPU, memory, I/O, and PSI telemetry sampling.
+type ResourceConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	Interval      time.Duration `yaml:"interval"`
+	RunID         string        `yaml:"run_id"`
+	CgroupRoot    string        `yaml:"cgroup_root"`
+	MaxSamples    uint64        `yaml:"max_samples"`
+	MaxDuration   time.Duration `yaml:"max_duration"`
+	RequireBounds bool          `yaml:"require_bounds"`
+}
+
+// CorrelationConfig configures Gate G3 read-only cross-tenant impact correlation.
+type CorrelationConfig struct {
+	Enabled              bool          `yaml:"enabled"`
+	PreEventWindow       time.Duration `yaml:"pre_event_window"`
+	ObservationWindow    time.Duration `yaml:"observation_window"`
+	PostEventWindow      time.Duration `yaml:"post_event_window"`
+	MinBaselineSamples   int           `yaml:"min_baseline_samples"`
+	BaselineHistoryLimit int           `yaml:"baseline_history_limit"`
+	MaxSampleAge         time.Duration `yaml:"max_sample_age"`
+	EvalInterval         time.Duration `yaml:"eval_interval"`
+	ZScoreThreshold      float64       `yaml:"z_score_threshold"`
+	IORatioThreshold     float64       `yaml:"io_ratio_threshold"`
+	PSIThresholdPct      float64       `yaml:"psi_threshold_pct"`
+	ScoreThreshold       float64       `yaml:"score_threshold"`
+	SharedHostKernel     bool          `yaml:"shared_host_kernel"`
+	SharedBlockDevice    bool          `yaml:"shared_block_device"`
 }
 
 // PrometheusConfig defines Prometheus metrics server configuration.
@@ -83,13 +118,34 @@ type RuleDefinition struct {
 	Conditions       RuleConditions `yaml:"conditions"`
 }
 
+// KubernetesConfig configures Kubernetes/containerd discovery, tenant mapping, and shared-kernel guards.
+type KubernetesConfig struct {
+	Enabled                bool              `yaml:"enabled"`
+	InCluster              bool              `yaml:"in_cluster"`
+	KubeconfigPath         string            `yaml:"kubeconfig_path"`
+	ClusterName            string            `yaml:"cluster_name"`
+	NodeName               string            `yaml:"node_name"`
+	NodeCgroupScope        bool              `yaml:"node_cgroup_scope"`
+	CgroupRoot             string            `yaml:"cgroup_root"`
+	SyncInterval           time.Duration     `yaml:"sync_interval"`
+	MetadataTTL            time.Duration     `yaml:"metadata_ttl"`
+	IgnoreExternalClusters bool              `yaml:"ignore_external_clusters"`
+	TenantPodLabelKeys     []string          `yaml:"tenant_pod_label_keys"`
+	TenantNSLabelKeys      []string          `yaml:"tenant_namespace_label_keys"`
+	TenantNamespaceMap     map[string]string `yaml:"tenant_namespace_map"`
+	AllowPodLabelFallback  bool              `yaml:"allow_pod_label_fallback"`
+}
+
 // Config represents the top-level ContainerGuard policy configuration.
 type Config struct {
-	Version    string           `yaml:"version"`
-	Daemon     DaemonConfig     `yaml:"daemon"`
-	Mitigation MitigationConfig `yaml:"mitigation"`
-	Export     ExportConfig     `yaml:"export"`
-	Rules      []RuleDefinition `yaml:"rules"`
+	Version     string            `yaml:"version"`
+	Daemon      DaemonConfig      `yaml:"daemon"`
+	Mitigation  MitigationConfig  `yaml:"mitigation"`
+	Export      ExportConfig      `yaml:"export"`
+	Kubernetes  KubernetesConfig  `yaml:"kubernetes"`
+	Resource    ResourceConfig    `yaml:"resource"`
+	Correlation CorrelationConfig `yaml:"correlation"`
+	Rules       []RuleDefinition  `yaml:"rules"`
 }
 
 // DefaultConfig provides conservative defaults.
@@ -103,16 +159,19 @@ func DefaultConfig() *Config {
 			LogLevel:        "info",
 		},
 		Mitigation: MitigationConfig{
-			Enabled:       true,
-			Mode:          "audit",
-			DefaultAction: "alert",
-			Cooldown:      5 * time.Second,
+			Enabled:                   true,
+			Mode:                      "audit",
+			DefaultAction:             "alert",
+			Cooldown:                  5 * time.Second,
+			AllowCgroupKillEscalation: false,
+			AllowedTargets:            nil,
 		},
 		Export: ExportConfig{
 			JSONL: JSONLExportConfig{
 				EventsLog:      "exec_paths_events.jsonl",
 				AlertsLog:      "exec_paths_alerts.jsonl",
 				MitigationsLog: "exec_paths_mitigations.jsonl",
+				ResourcesLog:   "",
 			},
 			SQLite: SQLiteExportConfig{
 				Enabled: true,
@@ -120,7 +179,7 @@ func DefaultConfig() *Config {
 			},
 			Prometheus: PrometheusConfig{
 				Enabled:    true,
-				ListenAddr: ":9115",
+				ListenAddr: "127.0.0.1:9115",
 				Path:       "/metrics",
 			},
 			Webhook: WebhookConfig{
@@ -128,6 +187,47 @@ func DefaultConfig() *Config {
 				URL:     "",
 				Timeout: 3 * time.Second,
 			},
+		},
+		Kubernetes: KubernetesConfig{
+			Enabled:                false,
+			InCluster:              false,
+			CgroupRoot:             "/sys/fs/cgroup",
+			SyncInterval:           2 * time.Second,
+			MetadataTTL:            15 * time.Second,
+			IgnoreExternalClusters: true,
+			TenantPodLabelKeys: []string{
+				"containerguard.io/tenant",
+				"tenant.containerguard.io/name",
+			},
+			TenantNSLabelKeys: []string{
+				"containerguard.io/tenant",
+				"tenant.containerguard.io/name",
+			},
+			TenantNamespaceMap:    map[string]string{},
+			AllowPodLabelFallback: false,
+		},
+		Resource: ResourceConfig{
+			Enabled:     false,
+			Interval:    1 * time.Second,
+			CgroupRoot:  "/sys/fs/cgroup",
+			MaxSamples:  0,
+			MaxDuration: 0,
+		},
+		Correlation: CorrelationConfig{
+			Enabled:              false,
+			PreEventWindow:       10 * time.Second,
+			ObservationWindow:    6 * time.Second,
+			PostEventWindow:      6 * time.Second,
+			MinBaselineSamples:   3,
+			BaselineHistoryLimit: 120,
+			MaxSampleAge:         5 * time.Second,
+			EvalInterval:         1 * time.Second,
+			ZScoreThreshold:      2.5,
+			IORatioThreshold:     3.0,
+			PSIThresholdPct:      5.0,
+			ScoreThreshold:       0.45,
+			SharedHostKernel:     true,
+			SharedBlockDevice:    true,
 		},
 		Rules: nil,
 	}
@@ -180,20 +280,145 @@ func LoadFile(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// ValidateAction verifies that a mitigation action string is a supported enum value.
+func ValidateAction(action string) error {
+	switch action {
+	case "alert", "kill", "freeze", "quarantine":
+		return nil
+	default:
+		return fmt.Errorf("invalid mitigation action %q: must be alert, kill, freeze, or quarantine", action)
+	}
+}
+
+// ValidateLoopbackListenAddr ensures a listen address explicitly binds loopback only.
+func ValidateLoopbackListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid listen_addr %q (expected loopback host:port): %w", addr, err)
+	}
+	if port == "" {
+		return fmt.Errorf("listen_addr %q missing port", addr)
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return fmt.Errorf("listen_addr %q must explicitly bind loopback (e.g. 127.0.0.1:%s), not all interfaces", addr, port)
+	}
+	if h == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen_addr %q is non-loopback; only loopback addresses are permitted", addr)
+	}
+	return nil
+}
+
 // Validate checks for structural and semantic validity.
 func Validate(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("configuration cannot be nil")
+	}
 	if cfg.Daemon.RingbufSizeKB <= 0 {
 		return fmt.Errorf("daemon.ringbuf_size_kb must be positive")
 	}
 	if cfg.Daemon.PendingTTL <= 0 {
 		return fmt.Errorf("daemon.pending_ttl must be positive")
 	}
+	if cfg.Daemon.MetricsInterval <= 0 {
+		return fmt.Errorf("daemon.metrics_interval must be positive")
+	}
+	if cfg.Resource.Enabled {
+		if cfg.Resource.Interval < 200*time.Millisecond || cfg.Resource.Interval > 60*time.Second {
+			return fmt.Errorf("resource.interval %s out of bounds [200ms, 60s]", cfg.Resource.Interval)
+		}
+		if cfg.Resource.MaxDuration < 0 {
+			return fmt.Errorf("resource.max_duration cannot be negative")
+		}
+		if (cfg.Resource.RequireBounds || cfg.Correlation.Enabled) && cfg.Resource.MaxSamples == 0 && cfg.Resource.MaxDuration == 0 {
+			return fmt.Errorf("bounded Gate G3/research execution requires positive resource.max_samples or resource.max_duration")
+		}
+		if cfg.Resource.RunID != "" && (strings.Contains(cfg.Resource.RunID, "..") || strings.ContainsAny(cfg.Resource.RunID, "/\\ ")) {
+			return fmt.Errorf("resource.run_id %q contains forbidden path characters", cfg.Resource.RunID)
+		}
+	}
+	if cfg.Correlation.Enabled {
+		if !cfg.Resource.Enabled {
+			return fmt.Errorf("correlation.enabled requires resource.enabled=true")
+		}
+		if cfg.Correlation.PreEventWindow <= 0 || cfg.Correlation.ObservationWindow <= 0 || cfg.Correlation.PostEventWindow < 0 {
+			return fmt.Errorf("correlation windows must have positive pre_event_window and observation_window and non-negative post_event_window")
+		}
+		if cfg.Correlation.MinBaselineSamples < 2 {
+			return fmt.Errorf("correlation.min_baseline_samples must be >= 2 (got %d)", cfg.Correlation.MinBaselineSamples)
+		}
+		if cfg.Correlation.MaxSampleAge <= 0 {
+			return fmt.Errorf("correlation.max_sample_age must be positive")
+		}
+	}
+
+	switch cfg.Mitigation.Mode {
+	case "audit", "enforce":
+	default:
+		return fmt.Errorf("mitigation.mode %q invalid: must be 'audit' or 'enforce'", cfg.Mitigation.Mode)
+	}
+
+	if err := ValidateAction(cfg.Mitigation.DefaultAction); err != nil {
+		return fmt.Errorf("mitigation.default_action: %w", err)
+	}
+	if cfg.Mitigation.Cooldown < 0 {
+		return fmt.Errorf("mitigation.cooldown cannot be negative")
+	}
+
+	if cfg.Export.Prometheus.Enabled && cfg.Export.Prometheus.ListenAddr != "" {
+		if err := ValidateLoopbackListenAddr(cfg.Export.Prometheus.ListenAddr); err != nil {
+			return fmt.Errorf("export.prometheus.listen_addr: %w", err)
+		}
+	}
+
+	if cfg.Mitigation.Mode == "enforce" && cfg.Mitigation.Enabled {
+		if len(cfg.Mitigation.AllowedTargets) == 0 {
+			return fmt.Errorf("mitigation.mode 'enforce' requires non-empty mitigation.allowed_targets explicit opt-in")
+		}
+		for i, target := range cfg.Mitigation.AllowedTargets {
+			trimmed := strings.TrimSpace(target)
+			if trimmed == "" || strings.EqualFold(trimmed, "host") || trimmed == "*" {
+				return fmt.Errorf("mitigation.allowed_targets[%d] %q is unsafe or empty", i, target)
+			}
+		}
+	}
+
+	seenIDs := make(map[string]bool, len(cfg.Rules))
 	for i, r := range cfg.Rules {
 		if r.ID == "" {
 			return fmt.Errorf("rule[%d] missing ID", i)
 		}
-		if r.Severity == "" {
+		if seenIDs[r.ID] {
+			return fmt.Errorf("duplicate rule ID %q", r.ID)
+		}
+		seenIDs[r.ID] = true
+
+		switch r.Severity {
+		case "LOW", "MEDIUM", "HIGH", "CRITICAL":
+		case "":
 			return fmt.Errorf("rule[%s] missing severity", r.ID)
+		default:
+			return fmt.Errorf("rule[%s] invalid severity %q: must be LOW, MEDIUM, HIGH, or CRITICAL", r.ID, r.Severity)
+		}
+
+		if r.MitigationAction != "" {
+			if err := ValidateAction(r.MitigationAction); err != nil {
+				return fmt.Errorf("rule[%s]: %w", r.ID, err)
+			}
+		}
+
+		if r.Enabled {
+			hasCondition := len(r.Conditions.MatchBinaries) > 0 ||
+				len(r.Conditions.PathPrefixes) > 0 ||
+				r.Conditions.RequireSetuidFlag ||
+				r.Conditions.RequireEmptyPathFlag
+			if !hasCondition {
+				return fmt.Errorf("enabled rule[%s] must specify at least one condition", r.ID)
+			}
 		}
 	}
 	return nil

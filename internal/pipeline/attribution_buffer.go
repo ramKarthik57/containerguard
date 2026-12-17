@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cg-smoke-test/internal/container"
@@ -29,23 +30,26 @@ func DefaultConfig() Config {
 }
 
 // AttributionBuffer buffers events whose cgroup identity is not yet resolved,
-// re-evaluating them when Docker lifecycle events occur or expiring them on timeout.
+// re-evaluating them when runtime lifecycle events occur or expiring them on timeout.
 type AttributionBuffer struct {
 	cfg        Config
-	resolver   *container.ContainerResolver
+	resolver   container.Resolver
 	accounting *telemetry.TelemetryAccounting
 
 	mu          sync.Mutex
 	pendingList *list.List                 // Chronological list of *telemetry.SecurityEvent
 	byCgroup    map[uint64][]*list.Element // cgroup -> list elements for O(1) lookup on container start
 
-	outChan chan *telemetry.SecurityEvent
+	outChan    chan *telemetry.SecurityEvent
+	runStarted atomic.Bool
+	runDone    chan struct{}
+	closeOnce  sync.Once
 }
 
 // NewAttributionBuffer creates an attribution buffer.
 func NewAttributionBuffer(
 	cfg Config,
-	resolver *container.ContainerResolver,
+	resolver container.Resolver,
 	accounting *telemetry.TelemetryAccounting,
 ) *AttributionBuffer {
 	return &AttributionBuffer{
@@ -55,6 +59,7 @@ func NewAttributionBuffer(
 		pendingList: list.New(),
 		byCgroup:    make(map[uint64][]*list.Element),
 		outChan:     make(chan *telemetry.SecurityEvent, cfg.OutputChannelSize),
+		runDone:     make(chan struct{}),
 	}
 }
 
@@ -68,34 +73,70 @@ func (ab *AttributionBuffer) Ingest(event *telemetry.SecurityEvent) {
 	info, state := ab.resolver.Resolve(event.CgroupID)
 
 	switch state {
+	case telemetry.AttributionFilteredForeignNode:
+		ab.accounting.AttributionFilteredForeign.Add(1)
+		return
+
+	case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping, telemetry.AttributionUnresolved:
+		ab.applyAttribution(event, info, state)
+		ab.emit(event)
+
+	case telemetry.AttributionPending:
+		ab.bufferPending(event)
+	}
+}
+
+func (ab *AttributionBuffer) applyAttribution(event *telemetry.SecurityEvent, info container.ContainerInfo, state telemetry.AttributionState) {
+	event.State = state
+	event.Runtime = info.Runtime
+	event.NodeName = info.NodeName
+	event.Namespace = info.Namespace
+	event.PodName = info.PodName
+	event.PodUID = info.PodUID
+	event.Tenant = info.Tenant
+	event.TenantSource = info.TenantSource
+	event.AttributionSource = info.AttributionSource
+	event.AttributionConfidence = info.AttributionConfidence
+	event.AttributionNote = info.AttributionNote
+
+	switch state {
 	case telemetry.AttributionResolved:
-		event.State = telemetry.AttributionResolved
 		event.ContainerID = info.ID
 		event.ContainerName = info.Name
 		event.Image = info.Image
 		event.CgroupPath = info.CgroupPath
 		ab.accounting.AttributionResolved.Add(1)
-		ab.emit(event)
 
 	case telemetry.AttributionHostConfirmed:
-		event.State = telemetry.AttributionHostConfirmed
-		event.ContainerName = "HOST"
-		event.ContainerID = "host"
-		event.CgroupPath = "/"
+		if info.Name != "" {
+			event.ContainerName = info.Name
+		} else {
+			event.ContainerName = "HOST"
+		}
+		if info.ID != "" {
+			event.ContainerID = info.ID
+		} else {
+			event.ContainerID = "host"
+		}
+		if info.CgroupPath != "" {
+			event.CgroupPath = info.CgroupPath
+		} else {
+			event.CgroupPath = "/"
+		}
 		ab.accounting.AttributionHost.Add(1)
-		ab.emit(event)
 
 	case telemetry.AttributionStaleMapping:
-		event.State = telemetry.AttributionStaleMapping
 		event.ContainerID = info.ID
 		event.ContainerName = info.Name
 		event.Image = info.Image
 		event.CgroupPath = info.CgroupPath
 		ab.accounting.AttributionStale.Add(1)
-		ab.emit(event)
 
-	case telemetry.AttributionPending:
-		ab.bufferPending(event)
+	case telemetry.AttributionUnresolved:
+		// Preserve any partial container/cgroup identifiers without guessing missing K8s/tenant fields.
+		event.ContainerID = info.ID
+		event.CgroupPath = info.CgroupPath
+		ab.accounting.AttributionUnresolved.Add(1)
 	}
 }
 
@@ -158,12 +199,7 @@ func (ab *AttributionBuffer) ResolveForCgroup(cgroupID uint64, info container.Co
 
 	for _, elem := range elements {
 		event := ab.pendingList.Remove(elem).(*telemetry.SecurityEvent)
-		event.State = telemetry.AttributionResolved
-		event.ContainerID = info.ID
-		event.ContainerName = info.Name
-		event.Image = info.Image
-		event.CgroupPath = info.CgroupPath
-		ab.accounting.AttributionResolved.Add(1)
+		ab.applyAttribution(event, info, telemetry.AttributionResolved)
 		ab.emit(event)
 	}
 
@@ -186,16 +222,15 @@ func (ab *AttributionBuffer) ExpireStale(now time.Time) {
 
 			// One final check before declaring UNRESOLVED
 			info, state := ab.resolver.Resolve(event.CgroupID)
-			if state == telemetry.AttributionResolved || state == telemetry.AttributionHostConfirmed {
-				event.State = state
-				event.ContainerID = info.ID
-				event.ContainerName = info.Name
-				event.Image = info.Image
-				event.CgroupPath = info.CgroupPath
-				ab.accounting.AttributionResolved.Add(1)
-			} else {
-				event.State = telemetry.AttributionUnresolved
-				ab.accounting.AttributionUnresolved.Add(1)
+			switch state {
+			case telemetry.AttributionFilteredForeignNode:
+				ab.accounting.AttributionFilteredForeign.Add(1)
+				elem = next
+				continue
+			case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping:
+				ab.applyAttribution(event, info, state)
+			default:
+				ab.applyAttribution(event, info, telemetry.AttributionUnresolved)
 			}
 			ab.emit(event)
 		} else {
@@ -214,6 +249,65 @@ func (ab *AttributionBuffer) Flush() {
 	ab.ExpireStale(time.Now().Add(24 * time.Hour))
 }
 
+// StopAndDrain waits for the Run loop to finish (if started), flushes all pending events
+// with bounded emit blocking, and closes the output channel cleanly.
+func (ab *AttributionBuffer) StopAndDrain(timeout time.Duration) {
+	if ab.runStarted.Load() {
+		select {
+		case <-ab.runDone:
+		case <-time.After(timeout):
+		}
+	}
+	ab.FlushWithTimeout(timeout)
+	ab.CloseOutput()
+}
+
+// FlushWithTimeout drains all remaining pending events into outChan without dropping under backpressure.
+func (ab *AttributionBuffer) FlushWithTimeout(timeout time.Duration) {
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	deadline := time.Now().Add(timeout)
+	for elem := ab.pendingList.Front(); elem != nil; {
+		next := elem.Next()
+		event := elem.Value.(*telemetry.SecurityEvent)
+		ab.pendingList.Remove(elem)
+		ab.cleanupCgroupIndex(event.CgroupID, elem)
+
+		info, state := ab.resolver.Resolve(event.CgroupID)
+		switch state {
+		case telemetry.AttributionFilteredForeignNode:
+			ab.accounting.AttributionFilteredForeign.Add(1)
+			elem = next
+			continue
+		case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping:
+			ab.applyAttribution(event, info, state)
+		default:
+			ab.applyAttribution(event, info, telemetry.AttributionUnresolved)
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			ab.emit(event)
+		} else {
+			select {
+			case ab.outChan <- event:
+			case <-time.After(remaining):
+				ab.accounting.QueueOverflows.Add(1)
+			}
+		}
+		elem = next
+	}
+	ab.accounting.CurrentPendingQueueDepth.Store(uint64(ab.pendingList.Len()))
+}
+
+// CloseOutput closes the output channel exactly once after all producers and Run() have stopped.
+func (ab *AttributionBuffer) CloseOutput() {
+	ab.closeOnce.Do(func() {
+		close(ab.outChan)
+	})
+}
+
 func (ab *AttributionBuffer) emit(event *telemetry.SecurityEvent) {
 	select {
 	case ab.outChan <- event:
@@ -224,6 +318,9 @@ func (ab *AttributionBuffer) emit(event *telemetry.SecurityEvent) {
 
 // Run starts the reconciliation and lifecycle-driven resolution loops.
 func (ab *AttributionBuffer) Run(ctx context.Context) {
+	ab.runStarted.Store(true)
+	defer close(ab.runDone)
+
 	ticker := time.NewTicker(ab.cfg.ReconcileInterval)
 	defer ticker.Stop()
 
@@ -232,8 +329,6 @@ func (ab *AttributionBuffer) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Flush pending events as UNRESOLVED on shutdown
-			ab.ExpireStale(time.Now().Add(24 * time.Hour))
 			return
 
 		case update, ok := <-updates:
