@@ -18,14 +18,18 @@ var (
 
 // ParsedCgroup describes structured runtime identifiers parsed from a cgroup v2 path.
 type ParsedCgroup struct {
-	NormalizedPath   string
-	ContainerID      string
-	Runtime          string
-	PodUID           string
-	KindNodeDockerID string
-	IsKubePod        bool
-	IsNodeInfra      bool
-	IsHostSlice      bool
+	NormalizedPath           string
+	CanonicalContainerPath   string
+	SubCgroupRelPath         string
+	ContainerID              string
+	Runtime                  string
+	PodUID                   string
+	KindNodeDockerID         string
+	IsKubePod                bool
+	IsCanonicalContainerRoot bool
+	IsDescendantSubCgroup    bool
+	IsNodeInfra              bool
+	IsHostSlice              bool
 }
 
 // CgroupEntry binds a live cgroup v2 directory inode to its parsed identity.
@@ -74,34 +78,43 @@ func ParseCgroupPath(relPath string) ParsedCgroup {
 			}
 		}
 
-		// Inspect leaf first, then walk backward to handle workloads creating sub-cgroups inside a container.
+		// Inspect container segment inside kubepods: distinguish canonical container root from descendant sub-cgroups.
 		for i := len(parts) - 1; i >= kubepodsIdx; i-- {
 			seg := parts[i]
+			var cid, rt string
 			switch {
 			case strings.HasPrefix(seg, "cri-containerd-") && strings.HasSuffix(seg, ".scope"):
-				cid := strings.TrimSuffix(strings.TrimPrefix(seg, "cri-containerd-"), ".scope")
-				if isHex64(cid) {
-					out.ContainerID = cid
-					out.Runtime = "containerd"
-					return out
+				cand := strings.TrimSuffix(strings.TrimPrefix(seg, "cri-containerd-"), ".scope")
+				if isHex64(cand) {
+					cid = cand
+					rt = "containerd"
 				}
 			case strings.HasPrefix(seg, "crio-") && strings.HasSuffix(seg, ".scope"):
-				cid := strings.TrimSuffix(strings.TrimPrefix(seg, "crio-"), ".scope")
-				if isHex64(cid) {
-					out.ContainerID = cid
-					out.Runtime = "cri-o"
-					return out
+				cand := strings.TrimSuffix(strings.TrimPrefix(seg, "crio-"), ".scope")
+				if isHex64(cand) {
+					cid = cand
+					rt = "cri-o"
 				}
 			case strings.HasPrefix(seg, "docker-") && strings.HasSuffix(seg, ".scope"):
-				cid := strings.TrimSuffix(strings.TrimPrefix(seg, "docker-"), ".scope")
-				if isHex64(cid) {
-					out.ContainerID = cid
-					out.Runtime = "docker"
-					return out
+				cand := strings.TrimSuffix(strings.TrimPrefix(seg, "docker-"), ".scope")
+				if isHex64(cand) {
+					cid = cand
+					rt = "docker"
 				}
 			case i == len(parts)-1 && isHex64(seg):
-				out.ContainerID = seg
-				out.Runtime = "containerd"
+				cid = seg
+				rt = "containerd"
+			}
+			if cid != "" {
+				out.ContainerID = cid
+				out.Runtime = rt
+				out.CanonicalContainerPath = "/" + strings.Join(parts[:i+1], "/")
+				if i == len(parts)-1 {
+					out.IsCanonicalContainerRoot = true
+				} else {
+					out.IsDescendantSubCgroup = true
+					out.SubCgroupRelPath = strings.Join(parts[i+1:], "/")
+				}
 				return out
 			}
 		}
@@ -137,22 +150,25 @@ func isHex64(s string) bool {
 }
 
 // CgroupScanSnapshot captures live cgroup v2 inode mappings from a cgroup root.
+// Canonical container cgroups (ByContainerID) are strictly separated from descendant sub-cgroups
+// so neither container identity nor downstream resource measurement can be overwritten or double-counted.
 type CgroupScanSnapshot struct {
-	ByInode       map[uint64]CgroupEntry
-	ByContainerID map[string]CgroupEntry
-	HostInodes    map[uint64]CgroupEntry
-	NodeInfraIno  map[uint64]CgroupEntry
+	ByInode                  map[uint64]CgroupEntry
+	ByContainerID            map[string]CgroupEntry   // Canonical container root ONLY
+	DescendantsByContainerID map[string][]CgroupEntry // Nested child sub-cgroups under canonical container root
+	HostInodes               map[uint64]CgroupEntry
+	NodeInfraIno             map[uint64]CgroupEntry
 }
 
 // ScanCgroupTree walks cgroupRoot cleanly and builds inode <-> parsed cgroup maps.
-// It prunes deep non-container host subtrees only when harmless, while indexing host slices,
-// kind node infrastructure cgroups, and Kubernetes container leaf cgroups.
+// Canonical runtime container cgroups are never overwritten by nested descendant sub-cgroups.
 func ScanCgroupTree(cgroupRoot string) (CgroupScanSnapshot, error) {
 	snap := CgroupScanSnapshot{
-		ByInode:       make(map[uint64]CgroupEntry),
-		ByContainerID: make(map[string]CgroupEntry),
-		HostInodes:    make(map[uint64]CgroupEntry),
-		NodeInfraIno:  make(map[uint64]CgroupEntry),
+		ByInode:                  make(map[uint64]CgroupEntry),
+		ByContainerID:            make(map[string]CgroupEntry),
+		DescendantsByContainerID: make(map[string][]CgroupEntry),
+		HostInodes:               make(map[uint64]CgroupEntry),
+		NodeInfraIno:             make(map[uint64]CgroupEntry),
 	}
 
 	if _, err := os.Stat(cgroupRoot); err != nil {
@@ -191,7 +207,11 @@ func ScanCgroupTree(cgroupRoot string) (CgroupScanSnapshot, error) {
 		snap.ByInode[ino] = entry
 
 		if parsed.ContainerID != "" && parsed.IsKubePod {
-			snap.ByContainerID[parsed.ContainerID] = entry
+			if parsed.IsCanonicalContainerRoot {
+				snap.ByContainerID[parsed.ContainerID] = entry
+			} else if parsed.IsDescendantSubCgroup {
+				snap.DescendantsByContainerID[parsed.ContainerID] = append(snap.DescendantsByContainerID[parsed.ContainerID], entry)
+			}
 		} else if parsed.IsNodeInfra {
 			snap.NodeInfraIno[ino] = entry
 		} else if parsed.IsHostSlice && !parsed.IsKubePod && parsed.ContainerID == "" && parsed.KindNodeDockerID == "" {

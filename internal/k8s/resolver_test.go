@@ -355,6 +355,9 @@ func TestHybridResolverPreservesDockerDetectionAndSQLitePersistence(t *testing.T
 	})
 
 	api := &mockK8sAPI{
+		namespaces: []NamespaceInfo{
+			{Name: "tenant-ns", Labels: map[string]string{"containerguard.io/tenant": "tenant-omega"}},
+		},
 		pods: []PodInfo{
 			{
 				Name: "api-pod", Namespace: "tenant-ns", UID: "33333333-0000-4000-8000-000000000003", NodeName: "worker-a",
@@ -414,5 +417,222 @@ func TestHybridResolverPreservesDockerDetectionAndSQLitePersistence(t *testing.T
 	storedEvs, err := store.QueryEventsByContainer(k8sCid, 10)
 	if err != nil || len(storedEvs) != 1 || storedEvs[0].Namespace != "tenant-ns" || storedEvs[0].Tenant != "tenant-omega" {
 		t.Fatalf("unexpected persisted K8s event rows: %+v err=%v", storedEvs, err)
+	}
+}
+
+type gatedMockK8sAPI struct {
+	mu         sync.Mutex
+	nodes      []NodeInfo
+	namespaces []NamespaceInfo
+	pods       []PodInfo
+	err        error
+	listHook   func(call int)
+	calls      int
+}
+
+func (g *gatedMockK8sAPI) ListNodes(ctx context.Context) ([]NodeInfo, error) {
+	g.mu.Lock()
+	g.calls++
+	c := g.calls
+	hook := g.listHook
+	g.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != nil {
+		return nil, g.err
+	}
+	return append([]NodeInfo(nil), g.nodes...), nil
+}
+
+func (g *gatedMockK8sAPI) ListNamespaces(ctx context.Context) ([]NamespaceInfo, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != nil {
+		return nil, g.err
+	}
+	return append([]NamespaceInfo(nil), g.namespaces...), nil
+}
+
+func (g *gatedMockK8sAPI) ListPods(ctx context.Context, nodeName string) ([]PodInfo, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != nil {
+		return nil, g.err
+	}
+	return append([]PodInfo(nil), g.pods...), nil
+}
+
+func TestK8sMetadataFreshnessOutageRecoveryAndMonotonicSync(t *testing.T) {
+	cgRoot := t.TempDir()
+	uid1 := "1111aaaa-0000-4000-8000-000000000001"
+	cid1 := "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa"
+	ino1, _ := makePodCgroupDir(t, cgRoot, "", uid1, cid1)
+
+	uidNew := "2222bbbb-0000-4000-8000-000000000002"
+	cidNew := "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb"
+
+	api := &gatedMockK8sAPI{
+		nodes:      []NodeInfo{{Name: "worker1", BootID: "b1"}},
+		namespaces: []NamespaceInfo{{Name: "alpha", Labels: map[string]string{"containerguard.io/tenant": "alpha-corp"}}},
+		pods: []PodInfo{{
+			Name: "app-1", Namespace: "alpha", UID: uid1, NodeName: "worker1",
+			Containers: []ContainerStatusInfo{{Name: "app", ContainerID: cid1, Runtime: "containerd", Running: true}},
+		}},
+	}
+
+	fakeNow := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return fakeNow
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		nowMu.Unlock()
+	}
+
+	cfg := DefaultResolverConfig()
+	cfg.CgroupRoot = cgRoot
+	cfg.MetadataTTL = 10 * time.Second
+	res := NewResolver(cfg, api)
+	res.nowFn = getNow
+
+	// 1. Healthy initial sync -> RESOLVED
+	if err := res.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("initial SyncOnce: %v", err)
+	}
+	if info, st := res.Resolve(ino1); st != telemetry.AttributionResolved || info.Tenant != "alpha-corp" {
+		t.Fatalf("expected healthy RESOLVED alpha-corp, got state=%s info=%+v", st, info)
+	}
+
+	// 2. Simulate API outage -> previously resolved pod downgrades to STALE_MAPPING;
+	//    newly created pod during outage fails closed as UNRESOLVED!
+	inoNew, _ := makePodCgroupDir(t, cgRoot, "", uidNew, cidNew)
+	api.mu.Lock()
+	api.err = fmt.Errorf("apiserver 503 unavailable")
+	api.mu.Unlock()
+	_ = res.SyncOnce(context.Background(), true)
+
+	if info, st := res.Resolve(ino1); st != telemetry.AttributionStaleMapping || !info.IsStale || info.AttributionSource != "k8s_api_cache_expired" {
+		t.Fatalf("expected cached pod downgraded to STALE_MAPPING during outage, got state=%s info=%+v", st, info)
+	}
+	if infoNew, stNew := res.Resolve(inoNew); stNew != telemetry.AttributionUnresolved || infoNew.Namespace != "" || infoNew.Tenant != "" {
+		t.Fatalf("expected new pod during outage UNRESOLVED with empty metadata, got state=%s info=%+v", stNew, infoNew)
+	}
+
+	// 3. Simulate API recovery -> clears error, both old and new pods become RESOLVED
+	api.mu.Lock()
+	api.err = nil
+	api.pods = append(api.pods, PodInfo{
+		Name: "app-2", Namespace: "alpha", UID: uidNew, NodeName: "worker1",
+		Containers: []ContainerStatusInfo{{Name: "app", ContainerID: cidNew, Runtime: "containerd", Running: true}},
+	})
+	api.mu.Unlock()
+	if err := res.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("recovery SyncOnce: %v", err)
+	}
+	if info, st := res.Resolve(ino1); st != telemetry.AttributionResolved || info.IsStale {
+		t.Fatalf("expected recovered RESOLVED for ino1, got state=%s info=%+v", st, info)
+	}
+	if info2, st2 := res.Resolve(inoNew); st2 != telemetry.AttributionResolved || info2.PodName != "app-2" {
+		t.Fatalf("expected recovered RESOLVED for new pod, got state=%s info=%+v", st2, info2)
+	}
+
+	// 4. MetadataTTL expiration without calling API -> cache expires conservatively
+	advance(11 * time.Second)
+	if infoExp, stExp := res.Resolve(ino1); stExp != telemetry.AttributionStaleMapping || !infoExp.IsStale {
+		t.Fatalf("expected expired cache (>MetadataTTL) downgraded to STALE_MAPPING, got state=%s info=%+v", stExp, infoExp)
+	}
+	if err := res.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("refresh SyncOnce: %v", err)
+	}
+	if _, st := res.Resolve(ino1); st != telemetry.AttributionResolved {
+		t.Fatalf("expected RESOLVED after refresh, got %s", st)
+	}
+
+	// 5. Concurrent sync ordering: slower older sync CANNOT overwrite newer identity metadata!
+	oldStarted := make(chan struct{})
+	allowOldReturn := make(chan struct{})
+	api.mu.Lock()
+	api.listHook = func(call int) {
+		if call == 5 {
+			close(oldStarted)
+			<-allowOldReturn
+		}
+	}
+	api.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = res.SyncOnce(context.Background(), false) // older sync (sees pre-update or blocked response)
+	}()
+
+	<-oldStarted
+	// Newer sync updates pod metadata BEFORE the blocked older sync completes
+	api.mu.Lock()
+	api.listHook = nil
+	api.namespaces = []NamespaceInfo{{Name: "alpha", Labels: map[string]string{"containerguard.io/tenant": "alpha-updated"}}}
+	api.mu.Unlock()
+	if err := res.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("newer SyncOnce: %v", err)
+	}
+
+	// Now unblock older sync (whose return reads whatever state or would overwrite if unguarded)
+	// Even better: restore old label BEFORE older ListNamespaces runs if unguarded, testing appliedSyncGen!
+	api.mu.Lock()
+	api.namespaces = []NamespaceInfo{{Name: "alpha", Labels: map[string]string{"containerguard.io/tenant": "alpha-stale-concurrent"}}}
+	api.mu.Unlock()
+	close(allowOldReturn)
+	wg.Wait()
+
+	infoFinal, stFinal := res.Resolve(ino1)
+	if stFinal != telemetry.AttributionResolved || infoFinal.Tenant != "alpha-updated" {
+		t.Fatalf("slower concurrent sync overwrote newer tenant identity! got state=%s tenant=%q", stFinal, infoFinal.Tenant)
+	}
+}
+
+func TestK8sNestedSubCgroupCanonicalResolution(t *testing.T) {
+	cgRoot := t.TempDir()
+	uid := "7777aaaa-0000-4000-8000-000000000007"
+	cid := "7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa7777aaaa"
+	canonicalIno, canonicalDir := makePodCgroupDir(t, cgRoot, "", uid, cid)
+	subDir := filepath.Join(canonicalDir, "subtask", "deep")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subIno := inodeForDir(t, subDir)
+
+	api := &mockK8sAPI{
+		nodes:      []NodeInfo{{Name: "w1", BootID: "b1"}},
+		namespaces: []NamespaceInfo{{Name: "ns1", Labels: map[string]string{"containerguard.io/tenant": "t-canonical"}}},
+		pods: []PodInfo{{
+			Name: "nested-pod", Namespace: "ns1", UID: uid, NodeName: "w1",
+			Containers: []ContainerStatusInfo{{Name: "app", ContainerID: cid, Runtime: "containerd", Running: true}},
+		}},
+	}
+	res := NewResolver(ResolverConfig{CgroupRoot: cgRoot, SyncInterval: time.Second, MetadataTTL: 10 * time.Second}, api)
+	if err := res.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	canonicalList := res.CanonicalContainers()
+	if len(canonicalList) != 1 || canonicalList[0].CgroupID != canonicalIno {
+		t.Fatalf("expected exactly 1 canonical container record (no double-counting), got %+v", canonicalList)
+	}
+
+	infoRoot, stRoot := res.Resolve(canonicalIno)
+	infoSub, stSub := res.Resolve(subIno)
+	if stRoot != telemetry.AttributionResolved || stSub != telemetry.AttributionResolved {
+		t.Fatalf("expected both canonical (%s) and descendant (%s) inodes resolved", stRoot, stSub)
+	}
+	if infoSub.CgroupID != canonicalIno || infoSub.CgroupPath != infoRoot.CgroupPath {
+		t.Fatalf("descendant cgroup must preserve canonical CgroupID (%d) and CgroupPath (%q), got (%d, %q)", canonicalIno, infoRoot.CgroupPath, infoSub.CgroupID, infoSub.CgroupPath)
 	}
 }

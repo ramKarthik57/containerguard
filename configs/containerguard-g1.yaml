@@ -21,7 +21,9 @@ kubernetes:
   node_cgroup_scope: false
   cgroup_root: "/sys/fs/cgroup"
   sync_interval: 1s
+  metadata_ttl: 15s
   ignore_external_clusters: true
+  allow_pod_label_fallback: false
   tenant_pod_label_keys:
     - "containerguard.io/tenant"
     - "tenant.containerguard.io/name"

@@ -254,12 +254,14 @@ func main() {
 			NodeCgroupScope:        kCfg.NodeCgroupScope,
 			CgroupRoot:             kCfg.CgroupRoot,
 			SyncInterval:           kCfg.SyncInterval,
+			MetadataTTL:            kCfg.MetadataTTL,
 			IgnoreExternalClusters: kCfg.IgnoreExternalClusters,
 			ExcludedKindNodeIDs:    k8s.DetectExcludedKindNodes(ctx, dockerClient, kCfg.ClusterName),
 			Tenant: k8s.TenantConfig{
-				PodLabelKeys:       kCfg.TenantPodLabelKeys,
-				NamespaceLabelKeys: kCfg.TenantNSLabelKeys,
-				NamespaceMap:       kCfg.TenantNamespaceMap,
+				PodLabelKeys:          kCfg.TenantPodLabelKeys,
+				NamespaceLabelKeys:    kCfg.TenantNSLabelKeys,
+				NamespaceMap:          kCfg.TenantNamespaceMap,
+				AllowPodLabelFallback: kCfg.AllowPodLabelFallback,
 			},
 		}
 		kResolver := k8s.NewResolver(resCfg, kClient)

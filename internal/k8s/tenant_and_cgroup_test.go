@@ -9,39 +9,75 @@ import (
 
 func TestTenantMapperExplicitPriorityAndNoNamespaceAssumption(t *testing.T) {
 	mapper := NewTenantMapper(TenantConfig{
-		PodLabelKeys:       []string{"containerguard.io/tenant"},
-		NamespaceLabelKeys: []string{"containerguard.io/tenant"},
+		PodLabelKeys:          []string{"containerguard.io/tenant", "tenant.containerguard.io/name"},
+		NamespaceLabelKeys:    []string{"containerguard.io/tenant", "tenant.containerguard.io/name"},
+		AllowPodLabelFallback: false,
 		NamespaceMap: map[string]string{
 			"payments-ns": "payments-org",
 		},
 	})
 
-	// 1. Unmapped namespace without pod/ns labels or map entry must NEVER guess tenant == namespace
+	// 1. Unmapped namespace without admin labels/map must NEVER guess tenant == namespace
 	res := mapper.Resolve(nil, "tenant-alpha", nil)
 	if res.Mapped || res.Tenant != "UNMAPPED" || res.Source != "unmapped" {
 		t.Fatalf("expected UNMAPPED without implicit namespace assumption, got %+v", res)
 	}
 
-	// 2. Explicit namespace_map entry applies when labels absent
-	resMap := mapper.Resolve(nil, "payments-ns", nil)
-	if !resMap.Mapped || resMap.Tenant != "payments-org" || resMap.Source != "namespace_map:payments-ns" {
-		t.Fatalf("expected namespace_map resolution, got %+v", resMap)
+	// 2. Untrusted pod-only label without admin namespace mapping is rejected by default
+	resUntrustedPod := mapper.Resolve(map[string]string{"containerguard.io/tenant": "self-claimed"}, "tenant-alpha", nil)
+	if resUntrustedPod.Mapped || resUntrustedPod.Tenant != "UNMAPPED" || resUntrustedPod.Confidence != "untrusted" {
+		t.Fatalf("expected untrusted pod-only label rejected by default, got %+v", resUntrustedPod)
 	}
 
-	// 3. Explicit namespace label takes priority over namespace_map
-	resNS := mapper.Resolve(nil, "payments-ns", map[string]string{"containerguard.io/tenant": "ns-override"})
-	if !resNS.Mapped || resNS.Tenant != "ns-override" || resNS.Source != "namespace_label:containerguard.io/tenant" {
-		t.Fatalf("expected namespace_label resolution, got %+v", resNS)
+	// 3. Explicit admin namespace_map entry applies deterministically (corroborated if pod matches)
+	resMap := mapper.Resolve(map[string]string{"containerguard.io/tenant": "payments-org"}, "payments-ns", nil)
+	if !resMap.Mapped || resMap.Tenant != "payments-org" || resMap.Source != "admin_namespace_map:payments-ns" || resMap.Conflicted {
+		t.Fatalf("expected corroborated admin_namespace_map resolution, got %+v", resMap)
 	}
 
-	// 4. Explicit pod label takes highest priority and records override note
-	resPod := mapper.Resolve(
-		map[string]string{"containerguard.io/tenant": "pod-team"},
+	// 4. Conflicting pod label NEVER overrides admin namespace_map; rejected with conflict provenance
+	resPodSpoof := mapper.Resolve(
+		map[string]string{"containerguard.io/tenant": "attacker-tenant"},
 		"payments-ns",
-		map[string]string{"containerguard.io/tenant": "ns-override"},
+		nil,
 	)
-	if !resPod.Mapped || resPod.Tenant != "pod-team" || resPod.Source != "pod_label:containerguard.io/tenant" || resPod.Note == "" {
-		t.Fatalf("expected pod_label highest priority with note, got %+v", resPod)
+	if !resPodSpoof.Mapped || resPodSpoof.Tenant != "payments-org" || !resPodSpoof.Conflicted || resPodSpoof.Confidence != "conflicted" {
+		t.Fatalf("expected pod spoof rejected with retained admin tenant and conflict flag, got %+v", resPodSpoof)
+	}
+
+	// 5. Conflicting admin namespace_map vs namespace_label fails closed as CONFLICT
+	resAdminConflict := mapper.Resolve(nil, "payments-ns", map[string]string{"containerguard.io/tenant": "other-org"})
+	if resAdminConflict.Mapped || resAdminConflict.Tenant != "CONFLICT" || !resAdminConflict.Conflicted {
+		t.Fatalf("expected admin map vs ns label conflict to fail closed as CONFLICT, got %+v", resAdminConflict)
+	}
+
+	// 6. Trusted namespace label resolves cleanly and rejects conflicting pod label override
+	resNS := mapper.Resolve(map[string]string{"containerguard.io/tenant": "hijacked"}, "alpha-ns", map[string]string{"containerguard.io/tenant": "alpha-corp"})
+	if !resNS.Mapped || resNS.Tenant != "alpha-corp" || !resNS.Conflicted {
+		t.Fatalf("expected namespace label authority to reject conflicting pod label, got %+v", resNS)
+	}
+
+	// 7. Conflicting multi-key namespace labels fail closed as CONFLICT
+	resNSMultiConflict := mapper.Resolve(nil, "multi-ns", map[string]string{
+		"containerguard.io/tenant":      "t1",
+		"tenant.containerguard.io/name": "t2",
+	})
+	if resNSMultiConflict.Mapped || resNSMultiConflict.Tenant != "CONFLICT" {
+		t.Fatalf("expected conflicting namespace label keys to return CONFLICT, got %+v", resNSMultiConflict)
+	}
+
+	// 8. Optional pod fallback allowed ONLY when enabled explicitly and namespace has no admin rule
+	fallbackMapper := NewTenantMapper(TenantConfig{
+		AllowPodLabelFallback: true,
+		NamespaceMap:          map[string]string{"locked-ns": "locked-tenant"},
+	})
+	resFB := fallbackMapper.Resolve(map[string]string{"containerguard.io/tenant": "dev-fallback"}, "dev-ns", nil)
+	if !resFB.Mapped || resFB.Tenant != "dev-fallback" || resFB.Confidence != "low" {
+		t.Fatalf("expected fallback tenant when explicitly enabled, got %+v", resFB)
+	}
+	resLocked := fallbackMapper.Resolve(map[string]string{"containerguard.io/tenant": "dev-fallback"}, "locked-ns", nil)
+	if !resLocked.Mapped || resLocked.Tenant != "locked-tenant" || !resLocked.Conflicted {
+		t.Fatalf("fallback must never override admin namespace map, got %+v", resLocked)
 	}
 }
 
@@ -58,10 +94,13 @@ func TestParseCgroupPathVariants(t *testing.T) {
 		t.Fatalf("unexpected normalized PodUID: %q", p.PodUID)
 	}
 
-	// 2. Node-local DaemonSet view inside containerd systemd cgroup namespace
-	local := ParseCgroupPath("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod4d6397dd_72e4_4d11_baca_2339e98f9076.slice/cri-containerd-" + cid + ".scope/subtask")
-	if !local.IsKubePod || local.ContainerID != cid || local.PodUID != "4d6397dd-72e4-4d11-baca-2339e98f9076" {
-		t.Fatalf("unexpected parsed node-local sub-cgroup: %+v", local)
+	// 2. Descendant sub-cgroup under containerd root preserves canonical parent path separately
+	local := ParseCgroupPath("/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod4d6397dd_72e4_4d11_baca_2339e98f9076.slice/cri-containerd-" + cid + ".scope/subtask/worker")
+	if !local.IsKubePod || local.ContainerID != cid || local.IsCanonicalContainerRoot || !local.IsDescendantSubCgroup || local.SubCgroupRelPath != "subtask/worker" {
+		t.Fatalf("unexpected parsed node-local descendant sub-cgroup: %+v", local)
+	}
+	if local.CanonicalContainerPath != "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod4d6397dd_72e4_4d11_baca_2339e98f9076.slice/cri-containerd-"+cid+".scope" {
+		t.Fatalf("unexpected CanonicalContainerPath: %q", local.CanonicalContainerPath)
 	}
 
 	// 3. Kind node infrastructure daemon (kubelet/containerd service inside node container)
@@ -96,8 +135,9 @@ func TestScanCgroupTreeRealInodes(t *testing.T) {
 	podDir := filepath.Join(root, "kubelet.slice", "kubelet-kubepods.slice", "kubelet-kubepods-besteffort.slice",
 		"kubelet-kubepods-besteffort-pod11111111_2222_3333_4444_555555555555.slice",
 		"cri-containerd-"+cid+".scope")
+	subDir := filepath.Join(podDir, "worker", "nested")
 	hostDir := filepath.Join(root, "user.slice", "user-1000.slice")
-	if err := os.MkdirAll(podDir, 0o755); err != nil {
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(hostDir, 0o755); err != nil {
@@ -105,14 +145,22 @@ func TestScanCgroupTreeRealInodes(t *testing.T) {
 	}
 
 	podIno := inodeForDir(t, podDir)
+	subIno := inodeForDir(t, subDir)
 	hostIno := inodeForDir(t, hostDir)
 
 	snap, err := ScanCgroupTree(root)
 	if err != nil {
 		t.Fatalf("ScanCgroupTree: %v", err)
 	}
-	if got, ok := snap.ByContainerID[cid]; !ok || got.Inode != podIno {
-		t.Fatalf("expected container cgroup inode %d, got %+v (ok=%v)", podIno, got, ok)
+	got, ok := snap.ByContainerID[cid]
+	if !ok || got.Inode != podIno || !got.Parsed.IsCanonicalContainerRoot {
+		t.Fatalf("expected canonical container cgroup inode %d to NOT be overwritten by descendant sub-cgroup %d, got %+v (ok=%v)", podIno, subIno, got, ok)
+	}
+	if descs := snap.DescendantsByContainerID[cid]; len(descs) != 2 {
+		t.Fatalf("expected 2 descendant cgroups ('worker' and 'worker/nested'), got %d: %+v", len(descs), descs)
+	}
+	if _, ok := snap.ByInode[subIno]; !ok {
+		t.Fatalf("expected nested sub-cgroup inode %d indexed in ByInode", subIno)
 	}
 	if _, ok := snap.HostInodes[hostIno]; !ok {
 		t.Fatalf("expected host inode %d in HostInodes", hostIno)

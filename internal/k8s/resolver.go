@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cg-smoke-test/internal/container"
@@ -22,6 +23,7 @@ type ResolverConfig struct {
 	NodeCgroupScope        bool // When true (DaemonSet mode), filter out events outside this node's local cgroup tree
 	CgroupRoot             string
 	SyncInterval           time.Duration
+	MetadataTTL            time.Duration // Max age of last successful K8s API sync before cached mappings downgrade
 	Tenant                 TenantConfig
 	ExcludedKindNodeIDs    map[string]string // optional node Docker container ID -> external cluster label
 	IgnoreExternalClusters bool
@@ -32,6 +34,7 @@ func DefaultResolverConfig() ResolverConfig {
 	return ResolverConfig{
 		CgroupRoot:             "/sys/fs/cgroup",
 		SyncInterval:           2 * time.Second,
+		MetadataTTL:            15 * time.Second,
 		Tenant:                 DefaultTenantConfig(),
 		ExcludedKindNodeIDs:    make(map[string]string),
 		IgnoreExternalClusters: true,
@@ -58,23 +61,27 @@ type K8sResolver struct {
 	api          APIClient
 	tenantMapper *TenantMapper
 
-	mu             sync.RWMutex
-	lastSyncOK     bool
-	lastSyncErr    string
-	lastSyncAt     time.Time
-	lastOnDemandAt time.Time
-	nodes          map[string]NodeInfo
-	nsLabels       map[string]map[string]string
-	byContainerID  map[string]activeContainerRecord
-	byCgroupID     map[uint64]activeContainerRecord
-	staleCgroupIDs map[uint64]container.ContainerInfo
-	hostCgroups    map[uint64]CgroupEntry
-	nodeInfraCg    map[uint64]CgroupEntry
-	allScannedIno  map[uint64]CgroupEntry
-	kindNodeNames  map[string]string // kindNodeDockerID -> verified K8s NodeName
-	sharedKernel   SharedKernelStatus
-	selfCgroupIno  map[uint64]bool
-	updatesChan    chan container.MappingUpdate
+	mu                   sync.RWMutex
+	nowFn                func() time.Time
+	nextSyncGen          atomic.Uint64
+	appliedSyncGen       uint64
+	lastSyncOK           bool
+	lastSyncErr          string
+	lastSyncAt           time.Time
+	lastSuccessfulSyncAt time.Time
+	lastOnDemandAt       time.Time
+	nodes                map[string]NodeInfo
+	nsLabels             map[string]map[string]string
+	byContainerID        map[string]activeContainerRecord
+	byCgroupID           map[uint64]activeContainerRecord
+	staleCgroupIDs       map[uint64]container.ContainerInfo
+	hostCgroups          map[uint64]CgroupEntry
+	nodeInfraCg          map[uint64]CgroupEntry
+	allScannedIno        map[uint64]CgroupEntry
+	kindNodeNames        map[string]string // kindNodeDockerID -> verified K8s NodeName
+	sharedKernel         SharedKernelStatus
+	selfCgroupIno        map[uint64]bool
+	updatesChan          chan container.MappingUpdate
 }
 
 // NewResolver constructs a Kubernetes-aware container & tenant resolver.
@@ -86,6 +93,9 @@ func NewResolver(cfg ResolverConfig, api APIClient) *K8sResolver {
 	if cfg.SyncInterval <= 0 {
 		cfg.SyncInterval = def.SyncInterval
 	}
+	if cfg.MetadataTTL <= 0 {
+		cfg.MetadataTTL = def.MetadataTTL
+	}
 	if cfg.ExcludedKindNodeIDs == nil {
 		cfg.ExcludedKindNodeIDs = make(map[string]string)
 	}
@@ -93,6 +103,7 @@ func NewResolver(cfg ResolverConfig, api APIClient) *K8sResolver {
 		cfg:            cfg,
 		api:            api,
 		tenantMapper:   NewTenantMapper(cfg.Tenant),
+		nowFn:          time.Now,
 		nodes:          make(map[string]NodeInfo),
 		nsLabels:       make(map[string]map[string]string),
 		byContainerID:  make(map[string]activeContainerRecord),
@@ -130,7 +141,48 @@ func (r *K8sResolver) SharedKernel() SharedKernelStatus {
 	return r.sharedKernel
 }
 
-// Resolve implements container.Resolver with fail-closed Kubernetes attribution (never guessing missing metadata).
+// CanonicalContainers returns one canonical ContainerInfo per active container, excluding descendant sub-cgroups
+// so downstream resource sampling cannot double-count nested cgroups.
+func (r *K8sResolver) CanonicalContainers() []container.ContainerInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]container.ContainerInfo, 0, len(r.byContainerID))
+	for _, rec := range r.byContainerID {
+		out = append(out, rec.Info)
+	}
+	return out
+}
+
+func (r *K8sResolver) isMetadataFreshLocked(now time.Time) bool {
+	if !r.lastSyncOK || r.lastSuccessfulSyncAt.IsZero() {
+		return false
+	}
+	return now.Sub(r.lastSuccessfulSyncAt) <= r.cfg.MetadataTTL
+}
+
+func (r *K8sResolver) resolveCachedLocked(cgroupID uint64, now time.Time) (container.ContainerInfo, telemetry.AttributionState, bool) {
+	if rec, ok := r.byCgroupID[cgroupID]; ok {
+		if r.isMetadataFreshLocked(now) {
+			return rec.Info, telemetry.AttributionResolved, true
+		}
+		downgraded := rec.Info
+		downgraded.IsStale = true
+		downgraded.AttributionSource = "k8s_api_cache_expired"
+		downgraded.AttributionConfidence = "stale"
+		reason := fmt.Sprintf("kubernetes metadata stale (age=%s > ttl=%s)", now.Sub(r.lastSuccessfulSyncAt).Round(time.Millisecond), r.cfg.MetadataTTL)
+		if !r.lastSyncOK && r.lastSyncErr != "" {
+			reason = fmt.Sprintf("kubernetes API unreachable (%s)", r.lastSyncErr)
+		}
+		downgraded.AttributionNote = reason + "; cached identity downgraded from RESOLVED"
+		return downgraded, telemetry.AttributionStaleMapping, true
+	}
+	if staleInfo, ok := r.staleCgroupIDs[cgroupID]; ok {
+		return staleInfo, telemetry.AttributionStaleMapping, true
+	}
+	return container.ContainerInfo{}, "", false
+}
+
+// Resolve implements container.Resolver with fail-closed Kubernetes attribution and bounded metadata freshness.
 func (r *K8sResolver) Resolve(cgroupID uint64) (container.ContainerInfo, telemetry.AttributionState) {
 	if cgroupID == 0 {
 		return container.ContainerInfo{
@@ -140,14 +192,11 @@ func (r *K8sResolver) Resolve(cgroupID uint64) (container.ContainerInfo, telemet
 		}, telemetry.AttributionUnresolved
 	}
 
+	now := r.nowFn()
 	r.mu.RLock()
-	if rec, ok := r.byCgroupID[cgroupID]; ok {
+	if info, st, hit := r.resolveCachedLocked(cgroupID, now); hit {
 		r.mu.RUnlock()
-		return rec.Info, telemetry.AttributionResolved
-	}
-	if staleInfo, ok := r.staleCgroupIDs[cgroupID]; ok {
-		r.mu.RUnlock()
-		return staleInfo, telemetry.AttributionStaleMapping
+		return info, st
 	}
 	entry, knownIno := r.allScannedIno[cgroupID]
 	lastDemand := r.lastOnDemandAt
@@ -157,16 +206,13 @@ func (r *K8sResolver) Resolve(cgroupID uint64) (container.ContainerInfo, telemet
 	r.mu.RUnlock()
 
 	// Rate-limited on-demand cgroup + API rescan when an unknown cgroup appears between periodic ticks.
-	if !knownIno && time.Since(lastDemand) > 200*time.Millisecond {
+	if !knownIno && now.Sub(lastDemand) > 200*time.Millisecond {
 		_ = r.SyncOnce(context.Background(), true)
+		now = r.nowFn()
 		r.mu.RLock()
-		if rec, ok := r.byCgroupID[cgroupID]; ok {
+		if info, st, hit := r.resolveCachedLocked(cgroupID, now); hit {
 			r.mu.RUnlock()
-			return rec.Info, telemetry.AttributionResolved
-		}
-		if staleInfo, ok := r.staleCgroupIDs[cgroupID]; ok {
-			r.mu.RUnlock()
-			return staleInfo, telemetry.AttributionStaleMapping
+			return info, st
 		}
 		entry, knownIno = r.allScannedIno[cgroupID]
 		syncOK = r.lastSyncOK
@@ -306,7 +352,9 @@ func (r *K8sResolver) Start(ctx context.Context) error {
 }
 
 // SyncOnce reconciles the Kubernetes API state (Nodes, Namespaces, Pods) with local /sys/fs/cgroup inodes.
+// Monotonic sync generation numbers guarantee slower concurrent syncs cannot overwrite newer identity snapshots.
 func (r *K8sResolver) SyncOnce(ctx context.Context, onDemand bool) error {
+	syncGen := r.nextSyncGen.Add(1)
 	cgSnap, cgErr := ScanCgroupTree(r.cfg.CgroupRoot)
 
 	var (
@@ -330,10 +378,17 @@ func (r *K8sResolver) SyncOnce(ctx context.Context, onDemand bool) error {
 		apiErr = fmt.Errorf("no Kubernetes API client configured")
 	}
 
+	now := r.nowFn()
 	r.mu.Lock()
-	if onDemand {
-		r.lastOnDemandAt = time.Now()
+	if onDemand && now.After(r.lastOnDemandAt) {
+		r.lastOnDemandAt = now
 	}
+	if syncGen < r.appliedSyncGen {
+		r.mu.Unlock()
+		return apiErr
+	}
+	r.appliedSyncGen = syncGen
+
 	if cgErr == nil {
 		r.allScannedIno = cgSnap.ByInode
 		r.hostCgroups = cgSnap.HostInodes
@@ -343,7 +398,8 @@ func (r *K8sResolver) SyncOnce(ctx context.Context, onDemand bool) error {
 	if apiErr != nil {
 		r.lastSyncOK = false
 		r.lastSyncErr = apiErr.Error()
-		// Never retain stale/unverified active mappings blindly if Pods disappeared locally on cgroup tree.
+		r.lastSyncAt = now
+		// Retire disappeared local cgroups and leave existing cached entries subject to Resolve outage/TTL downgrade.
 		if cgErr == nil {
 			r.retireMissingCgroupsLocked(cgSnap)
 		}
@@ -353,7 +409,8 @@ func (r *K8sResolver) SyncOnce(ctx context.Context, onDemand bool) error {
 
 	r.lastSyncOK = true
 	r.lastSyncErr = ""
-	r.lastSyncAt = time.Now()
+	r.lastSyncAt = now
+	r.lastSuccessfulSyncAt = now
 
 	nodeMap := make(map[string]NodeInfo, len(nodes))
 	for _, n := range nodes {
@@ -428,8 +485,26 @@ func (r *K8sResolver) SyncOnce(ctx context.Context, onDemand bool) error {
 				CgroupPath: cgEntry.Parsed.NormalizedPath,
 				PodUID:     pod.UID,
 			}
+			// Canonical container index contains ONLY the canonical container root cgroup.
 			nextByID[cs.ContainerID] = rec
 			nextByCgroup[cgEntry.Inode] = rec
+
+			// Map any descendant child cgroups to the same canonical container identity without replacing canonical CgroupID/CgroupPath.
+			for _, descEntry := range cgSnap.DescendantsByContainerID[cs.ContainerID] {
+				descInfo := info
+				descNote := fmt.Sprintf("descendant sub-cgroup (%s) mapped to canonical container cgroup", descEntry.Parsed.SubCgroupRelPath)
+				if descInfo.AttributionNote != "" {
+					descInfo.AttributionNote += "; " + descNote
+				} else {
+					descInfo.AttributionNote = descNote
+				}
+				nextByCgroup[descEntry.Inode] = activeContainerRecord{
+					Info:       descInfo,
+					CgroupID:   cgEntry.Inode,
+					CgroupPath: cgEntry.Parsed.NormalizedPath,
+					PodUID:     pod.UID,
+				}
+			}
 
 			prev, existed := r.byCgroupID[cgEntry.Inode]
 			if !existed || prev.Info.ID != info.ID || prev.Info.PodUID != info.PodUID {

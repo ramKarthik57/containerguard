@@ -97,10 +97,12 @@ type KubernetesConfig struct {
 	NodeCgroupScope        bool              `yaml:"node_cgroup_scope"`
 	CgroupRoot             string            `yaml:"cgroup_root"`
 	SyncInterval           time.Duration     `yaml:"sync_interval"`
+	MetadataTTL            time.Duration     `yaml:"metadata_ttl"`
 	IgnoreExternalClusters bool              `yaml:"ignore_external_clusters"`
 	TenantPodLabelKeys     []string          `yaml:"tenant_pod_label_keys"`
 	TenantNSLabelKeys      []string          `yaml:"tenant_namespace_label_keys"`
 	TenantNamespaceMap     map[string]string `yaml:"tenant_namespace_map"`
+	AllowPodLabelFallback  bool              `yaml:"allow_pod_label_fallback"`
 }
 
 // Config represents the top-level ContainerGuard policy configuration.
@@ -157,6 +159,7 @@ func DefaultConfig() *Config {
 			InCluster:              false,
 			CgroupRoot:             "/sys/fs/cgroup",
 			SyncInterval:           2 * time.Second,
+			MetadataTTL:            15 * time.Second,
 			IgnoreExternalClusters: true,
 			TenantPodLabelKeys: []string{
 				"containerguard.io/tenant",
@@ -166,7 +169,8 @@ func DefaultConfig() *Config {
 				"containerguard.io/tenant",
 				"tenant.containerguard.io/name",
 			},
-			TenantNamespaceMap: map[string]string{},
+			TenantNamespaceMap:    map[string]string{},
+			AllowPodLabelFallback: false,
 		},
 		Rules: nil,
 	}
