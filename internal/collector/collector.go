@@ -2,9 +2,11 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -41,20 +43,37 @@ func DefaultCollectorConfig() CollectorConfig {
 	}
 }
 
+// sampleConsumer abstracts pipeline ingestion for unit testing and production runs.
+type sampleConsumer interface {
+	ProcessRawSample(ctx context.Context, sample []byte) (*telemetry.SecurityEvent, error)
+}
+
+// ringbufReader abstracts cilium/ebpf/ringbuf.Reader for deterministic shutdown testing.
+type ringbufReader interface {
+	Read() (ringbuf.Record, error)
+	Flush() error
+	AvailableBytes() int
+	Close() error
+}
+
 // BPFCollector manages eBPF loading, ring buffer consumption, and kernel metric polling.
 type BPFCollector struct {
 	bpfPath    string
 	cfg        CollectorConfig
-	ingester   *pipeline.Ingester
+	ingester   sampleConsumer
 	accounting *telemetry.TelemetryAccounting
 
 	spec       *ebpf.CollectionSpec
 	collection *ebpf.Collection
 	links      []link.Link
-	ringReader *ringbuf.Reader
+	ringReader ringbufReader
 
-	mu     sync.Mutex
-	closed bool
+	mu          sync.Mutex
+	closed      bool
+	draining    atomic.Bool
+	readDone    chan struct{}
+	metricsDone chan struct{}
+	settleDelay time.Duration
 }
 
 // NewBPFCollector initializes the collector configuration with defaults.
@@ -77,10 +96,11 @@ func NewBPFCollectorWithConfig(
 		cfg.RingBufSizeKB = 16384
 	}
 	return &BPFCollector{
-		bpfPath:    bpfPath,
-		cfg:        cfg,
-		ingester:   ingester,
-		accounting: accounting,
+		bpfPath:     bpfPath,
+		cfg:         cfg,
+		ingester:    ingester,
+		accounting:  accounting,
+		settleDelay: 35 * time.Millisecond,
 	}
 }
 
@@ -150,33 +170,40 @@ func (c *BPFCollector) Start(ctx context.Context) error {
 		collection.Close()
 		return fmt.Errorf("initializing ring buffer reader: %w", err)
 	}
+
+	c.mu.Lock()
 	c.ringReader = reader
+	c.readDone = make(chan struct{})
+	c.metricsDone = make(chan struct{})
+	c.mu.Unlock()
 
 	log.Printf("[collector] eBPF telemetry engine active: %s (%d tracepoints attached)", c.bpfPath, len(c.links))
-
-	// Clean shutdown helper: when ctx cancels, stop the ring reader to unblock readLoop
-	go func() {
-		<-ctx.Done()
-		c.StopReader()
-	}()
 
 	// Start background kernel metrics sync loop
 	go c.pollKernelMetrics(ctx)
 
-	// Start ring buffer reader loop
+	// Start ring buffer reader loop (caller invokes StopAndDrain on shutdown before Close)
 	go c.readLoop(ctx)
 
 	return nil
 }
 
 func (c *BPFCollector) readLoop(ctx context.Context) {
-	defer c.Close()
+	c.mu.Lock()
+	doneCh := c.readDone
+	reader := c.ringReader
+	c.mu.Unlock()
+	if doneCh != nil {
+		defer close(doneCh)
+	}
+	if reader == nil {
+		return
+	}
 
 	if c.cfg.SimulatedPauseSec > 0 {
 		log.Printf("[collector] [BENCHMARK] Simulating userspace backpressure: pausing reader for %d seconds...", c.cfg.SimulatedPauseSec)
 		select {
 		case <-ctx.Done():
-			return
 		case <-time.After(time.Duration(c.cfg.SimulatedPauseSec) * time.Second):
 			log.Printf("[collector] [BENCHMARK] Userspace backpressure pause complete. Resuming ring buffer consumption.")
 		}
@@ -187,10 +214,25 @@ func (c *BPFCollector) readLoop(ctx context.Context) {
 			time.Sleep(time.Duration(c.cfg.SimulatedDelayMS) * time.Millisecond)
 		}
 
-		record, err := c.ringReader.Read()
+		record, err := reader.Read()
 		if err != nil {
-			if ctx.Err() != nil || c.isClosed() {
+			if errors.Is(err, ringbuf.ErrFlushed) {
+				// Reader was flushed during orderly shutdown; continue if bytes remain, otherwise exit cleanly.
+				if reader.AvailableBytes() > 0 {
+					continue
+				}
+				if c.draining.Load() || ctx.Err() != nil {
+					log.Println("[collector] ring buffer drained and consumer stopped gracefully")
+					return
+				}
+				continue
+			}
+			if errors.Is(err, ringbuf.ErrClosed) || c.isClosed() {
 				log.Println("[collector] ring buffer consumer stopped gracefully")
+				return
+			}
+			if ctx.Err() != nil && c.draining.Load() {
+				log.Printf("[collector] ring buffer read terminated during drain: %v", err)
 				return
 			}
 			log.Printf("[collector] ring buffer read error: %v", err)
@@ -207,6 +249,65 @@ func (c *BPFCollector) isClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed
+}
+
+// StopAndDrain executes an orderly producer shutdown and bounded ring-buffer drain:
+// 1. Detach all eBPF tracepoint producers first so no new kernel hooks fire.
+// 2. Wait briefly for any already-executing kernel probe to commit its ringbuf submission.
+// 3. Flush the ring-buffer reader so readLoop consumes all remaining records before exiting.
+// 4. Wait for readLoop and pollKernelMetrics to exit within timeout, falling back to StopReader on timeout.
+func (c *BPFCollector) StopAndDrain(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	c.draining.Store(true)
+
+	// 1. Detach producers first while readLoop is still draining.
+	c.mu.Lock()
+	c.closeLinks()
+	reader := c.ringReader
+	readDone := c.readDone
+	metricsDone := c.metricsDone
+	settle := c.settleDelay
+	c.mu.Unlock()
+
+	if metricsDone != nil {
+		select {
+		case <-metricsDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	// 2. Allow any in-flight BPF probe already past tracepoint entry to finish bpf_ringbuf_submit.
+	if settle > 0 {
+		time.Sleep(settle)
+	}
+
+	// 3. Unblock readLoop via Flush() so every queued ring-buffer sample is read before exit.
+	if reader != nil {
+		if err := reader.Flush(); err != nil && !errors.Is(err, ringbuf.ErrClosed) {
+			log.Printf("[collector] warning: ringbuf Flush error: %v", err)
+		}
+	}
+
+	// 4. Wait for readLoop to finish draining with bounded timeout.
+	if readDone != nil {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		select {
+		case <-readDone:
+			return nil
+		case <-deadline.C:
+			c.StopReader()
+			select {
+			case <-readDone:
+			case <-time.After(500 * time.Millisecond):
+			}
+			return fmt.Errorf("ring buffer drain exceeded timeout (%v)", timeout)
+		}
+	}
+	return nil
 }
 
 // StopReader closes only the ring buffer reader, unblocking readLoop while preserving maps for final polling.
@@ -239,7 +340,7 @@ func (c *BPFCollector) Close() error {
 
 	var firstErr error
 	if c.ringReader != nil {
-		if err := c.ringReader.Close(); err != nil && firstErr == nil {
+		if err := c.ringReader.Close(); err != nil && !errors.Is(err, ringbuf.ErrClosed) && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -253,11 +354,16 @@ func (c *BPFCollector) Close() error {
 
 // PollKernelMetrics reads hardware/kernel counters directly from BPF maps.
 func (c *BPFCollector) PollKernelMetrics() error {
-	if c.collection == nil {
-		return fmt.Errorf("bpf collection not loaded")
+	c.mu.Lock()
+	col := c.collection
+	closed := c.closed
+	c.mu.Unlock()
+
+	if closed || col == nil {
+		return fmt.Errorf("bpf collection not loaded or already closed")
 	}
 
-	counterMap := c.collection.Maps["telemetry_counters"]
+	counterMap := col.Maps["telemetry_counters"]
 	if counterMap == nil {
 		return fmt.Errorf("telemetry_counters map not found")
 	}
@@ -282,14 +388,19 @@ func (c *BPFCollector) PollKernelMetrics() error {
 }
 
 func (c *BPFCollector) pollKernelMetrics(ctx context.Context) {
+	c.mu.Lock()
+	doneCh := c.metricsDone
+	c.mu.Unlock()
+	if doneCh != nil {
+		defer close(doneCh)
+	}
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			// One final poll on shutdown
-			_ = c.PollKernelMetrics()
 			return
 		case <-ticker.C:
 			_ = c.PollKernelMetrics()

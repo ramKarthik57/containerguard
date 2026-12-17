@@ -173,20 +173,25 @@ func TestMitigationPIDNamespaceTranslation(t *testing.T) {
 	engine.SetCgroupRoot(cgRoot)
 	engine.SetBootOffsetNS(0)
 
-	// Force pidfd ENOSYS fallback to verified killFunc to test both path and LocalPID reporting
-	var killedPIDs []int
+	// Verify verified pidfd handle kills translated local PID 42 without ever calling numerical kill(2)
+	var numericalKilled bool
+	var openedPID int
+	var signaledFD int
+	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {
+		numericalKilled = true
+		return nil
+	})
 	engine.SetPidfdFuncs(
-		func(pid int) (int, error) { return -1, syscall.ENOSYS },
-		func(pidfd int, sig syscall.Signal) error { return nil },
+		func(pid int) (int, error) {
+			openedPID = pid
+			return 88, nil
+		},
+		func(pidfd int, sig syscall.Signal) error {
+			signaledFD = pidfd
+			return nil
+		},
 		func(fd int) error { return nil },
 	)
-	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {
-		killedPIDs = append(killedPIDs, pid)
-		if pid == 42 {
-			return nil
-		}
-		return syscall.ESRCH
-	})
 
 	ev := &telemetry.SecurityEvent{
 		State:         telemetry.AttributionResolved,
@@ -212,11 +217,105 @@ func TestMitigationPIDNamespaceTranslation(t *testing.T) {
 	if !rec.Success {
 		t.Fatalf("expected mitigation success after translation, got failure: %s", rec.Message)
 	}
-	if rec.LocalPID != 42 {
-		t.Errorf("expected translated LocalPID 42, got %d", rec.LocalPID)
+	if rec.LocalPID != 42 || openedPID != 42 || signaledFD != 88 {
+		t.Errorf("expected translated LocalPID=42 via pidfd 88, got LocalPID=%d opened=%d signaledFD=%d", rec.LocalPID, openedPID, signaledFD)
 	}
-	if len(killedPIDs) != 1 || killedPIDs[0] != 42 {
-		t.Errorf("must NEVER signal unverified root TGID 99999 first; expected only [42], got %v", killedPIDs)
+	if numericalKilled {
+		t.Errorf("numerical kill(2) must NEVER be invoked when pidfd is used")
+	}
+}
+
+func TestMitigationPidfdUnavailableFailsClosedWithoutNumericalKill(t *testing.T) {
+	cgRel := "/system.slice/docker-cont-enosys.scope"
+	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 42, 99999, "bad_tool", 100, cgRel)
+
+	engine := NewEngine(policy.MitigationConfig{
+		Enabled:                   true,
+		Mode:                      "enforce",
+		DefaultAction:             "kill",
+		AllowCgroupKillEscalation: false,
+		AllowedTargets:            []string{"ns-container"},
+	})
+	engine.SetProcRoot(procRoot)
+	engine.SetCgroupRoot(cgRoot)
+	engine.SetBootOffsetNS(0)
+
+	numericalKilled := false
+	engine.SetKillFunc(func(pid int, sig syscall.Signal) error {
+		numericalKilled = true
+		return nil
+	})
+	engine.SetPidfdFuncs(
+		func(pid int) (int, error) { return -1, syscall.ENOSYS },
+		func(pidfd int, sig syscall.Signal) error { return nil },
+		func(fd int) error { return nil },
+	)
+
+	rec := engine.Execute(&detection.Alert{
+		ID:               "ALERT-ENOSYS",
+		RuleID:           "CG-RULE-002",
+		MitigationAction: "kill",
+		Event: &telemetry.SecurityEvent{
+			State:         telemetry.AttributionResolved,
+			SeqNum:        108,
+			TGID:          99999,
+			StartTimeNS:   1_000_000_000,
+			CgroupID:      cgInode,
+			CgroupPath:    cgRel,
+			ContainerID:   "cont-enosys",
+			ContainerName: "ns-container",
+			Comm:          "bad_tool",
+		},
+	})
+	if numericalKilled {
+		t.Fatalf("numerical kill(2) MUST NOT run on ENOSYS; PID reuse cannot be prevented without pidfd")
+	}
+	if rec.Success {
+		t.Fatalf("expected ENOSYS without pidfd to fail closed, got Success=true: %s", rec.Message)
+	}
+}
+
+func TestMitigationBoottimeOffsetPreventsCollision(t *testing.T) {
+	cgRel := "/system.slice/docker-cont-sleep.scope"
+	// Process A started at boottime 510s (51000 ticks) when bootOffset=500s -> monotonic start is 10s!
+	// Target Process B had eBPF monotonic start_time=510s (510_000_000_000 ns).
+	procRoot, cgRoot, cgInode := setupMockProcAndCgroup(t, 45, 5050, "worker", 51000, cgRel)
+
+	engine := NewEngine(policy.MitigationConfig{
+		Enabled:        true,
+		Mode:           "enforce",
+		DefaultAction:  "kill",
+		AllowedTargets: []string{"sleep-lab"},
+	})
+	engine.SetProcRoot(procRoot)
+	engine.SetCgroupRoot(cgRoot)
+	engine.SetBootOffsetNS(500 * 1_000_000_000)
+
+	signaled := false
+	engine.SetPidfdFuncs(
+		func(pid int) (int, error) { return 11, nil },
+		func(pidfd int, sig syscall.Signal) error { signaled = true; return nil },
+		func(fd int) error { return nil },
+	)
+
+	rec := engine.Execute(&detection.Alert{
+		ID:               "ALERT-BOOTOFFSET",
+		RuleID:           "CG-RULE-002",
+		MitigationAction: "kill",
+		Event: &telemetry.SecurityEvent{
+			State:         telemetry.AttributionResolved,
+			SeqNum:        109,
+			TGID:          5050,
+			StartTimeNS:   510 * 1_000_000_000, // matches raw boottime ticks ONLY if offset weren't subtracted!
+			CgroupID:      cgInode,
+			CgroupPath:    cgRel,
+			ContainerID:   "cont-sleep",
+			ContainerName: "sleep-lab",
+			Comm:          "worker",
+		},
+	})
+	if signaled || rec.Success {
+		t.Fatalf("pre-sleep process colliding with post-sleep monotonic timestamp MUST be rejected; rec=%+v", rec)
 	}
 }
 

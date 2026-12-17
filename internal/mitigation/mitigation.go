@@ -302,19 +302,18 @@ func (e *Engine) verifyProcStartTime(procDir string, expectedStartNS uint64) err
 
 	// USER_HZ is 100 on Linux (10ms per tick = 10,000,000 ns).
 	procStartNS := ticks * 10_000_000
-	const toleranceNS = uint64(100_000_000) // 100ms tolerance for tick quantization
-
-	if absDiffU64(procStartNS, expectedStartNS) <= toleranceNS {
+	// /proc/<pid>/stat starttime uses monotonic boottime on Linux >= 5.5; subtract bootOffsetNS
+	// (CLOCK_BOOTTIME - CLOCK_MONOTONIC) so start_time (CLOCK_MONOTONIC) comparisons stay strict after suspend.
+	adjusted := int64(procStartNS) - e.bootOffsetNS
+	if adjusted <= 0 {
+		return fmt.Errorf("process start time invalid after boottime adjustment (proc_ns=%d offset=%d)", procStartNS, e.bootOffsetNS)
+	}
+	const toleranceNS = uint64(100_000_000) // 100ms tolerance for 10ms tick quantization
+	if absDiffU64(uint64(adjusted), expectedStartNS) <= toleranceNS {
 		return nil
 	}
-	if e.bootOffsetNS != 0 {
-		adjusted := int64(procStartNS) - e.bootOffsetNS
-		if adjusted > 0 && absDiffU64(uint64(adjusted), expectedStartNS) <= toleranceNS {
-			return nil
-		}
-	}
 
-	return fmt.Errorf("process start time mismatch (proc_ticks=%d proc_ns=%d expected_ns=%d)", ticks, procStartNS, expectedStartNS)
+	return fmt.Errorf("process start time mismatch (proc_ticks=%d proc_mono_ns=%d expected_ns=%d)", ticks, adjusted, expectedStartNS)
 }
 
 func absDiffU64(a, b uint64) uint64 {
@@ -500,14 +499,9 @@ func (e *Engine) Execute(alert *detection.Alert) *Record {
 					err = e.pidfdSignalFn(pidfd, syscall.SIGKILL)
 				}
 				_ = e.closeFdFn(pidfd)
-			} else if pErr == syscall.ENOSYS {
-				if _, vErr := e.verifyProcessInstance(localPID, ev); vErr != nil {
-					err = vErr
-				} else {
-					err = e.killFunc(localPID, syscall.SIGKILL)
-				}
 			} else {
-				err = fmt.Errorf("pidfd_open(%d): %w", localPID, pErr)
+				// Fail closed without numerical kill(2) fallback: without pidfd, PID reuse races cannot be prevented atomically.
+				err = fmt.Errorf("pidfd_open(%d) unavailable (%w); refusing unsafe numerical PID signaling", localPID, pErr)
 			}
 		}
 

@@ -247,18 +247,24 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("[containerguard] Shutdown signal received, terminating collector...")
-			// 1. Stop ring buffer reader to unblock readLoop while keeping BPF maps accessible
-			bpfCollector.StopReader()
+			log.Println("[containerguard] Shutdown signal received, executing orderly producer shutdown and ring-buffer drain...")
+			const drainTimeout = 3 * time.Second
+			drainDone := make(chan error, 1)
 
-			// 2. Flush ingester sequence gap tracker
-			ingester.Flush()
+			// Orderly drain pipeline concurrently while main loop drains outChan to prevent queue overflow:
+			// 1. Detach eBPF producers and flush/drain BPF ring buffer into ingester/buffer
+			// 2. Flush sequence gap tracker
+			// 3. Flush pending attribution events and close outChan
+			go func() {
+				dErr := bpfCollector.StopAndDrain(drainTimeout)
+				ingester.Flush()
+				buffer.StopAndDrain(drainTimeout)
+				drainDone <- dErr
+			}()
 
-			// 3. Force-expire any lingering pending events to UNRESOLVED to cleanly drain queue to 0
-			buffer.Flush()
-
-			// 4. Drain remaining events in outChan up to 3 seconds deadline
-			drainTimeout := time.After(3 * time.Second)
+			// Drain remaining events in outChan until closed or bounded deadline elapses
+			drainDeadline := time.NewTimer(drainTimeout + time.Second)
+			defer drainDeadline.Stop()
 		drainLoop:
 			for {
 				select {
@@ -269,6 +275,12 @@ func main() {
 					lineageTracker.RecordExec(event)
 					alerts := detectionEngine.Evaluate(event)
 					for _, alert := range alerts {
+						mitigRec := mitigEngine.Execute(alert)
+						if mitigRec != nil {
+							if err := exporter.ExportMitigation(mitigRec); err != nil {
+								log.Printf("[export] error persisting mitigation %s during drain: %v", mitigRec.ID, err)
+							}
+						}
 						if err := exporter.ExportAlert(alert); err != nil {
 							log.Printf("[export] error persisting alert %s during drain: %v", alert.ID, err)
 						}
@@ -279,15 +291,17 @@ func main() {
 					} else {
 						accounting.EventsProcessed.Add(1)
 					}
-				case <-drainTimeout:
+				case <-drainDeadline.C:
 					log.Println("[containerguard] Drain deadline elapsed during shutdown.")
-					break drainLoop
-				default:
 					break drainLoop
 				}
 			}
 
-			// 5. Synchronously poll final kernel metrics from BPF maps *now* that all events have drained
+			if dErr := <-drainDone; dErr != nil {
+				log.Printf("[collector] warning during drain: %v", dErr)
+			}
+
+			// 4. Synchronously poll final kernel metrics from BPF maps after all producers stopped and drained
 			if err := bpfCollector.PollKernelMetrics(); err != nil {
 				log.Printf("[collector] warning: final kernel metrics poll: %v", err)
 			}

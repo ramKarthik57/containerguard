@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cg-smoke-test/internal/container"
@@ -39,7 +40,10 @@ type AttributionBuffer struct {
 	pendingList *list.List                 // Chronological list of *telemetry.SecurityEvent
 	byCgroup    map[uint64][]*list.Element // cgroup -> list elements for O(1) lookup on container start
 
-	outChan chan *telemetry.SecurityEvent
+	outChan    chan *telemetry.SecurityEvent
+	runStarted atomic.Bool
+	runDone    chan struct{}
+	closeOnce  sync.Once
 }
 
 // NewAttributionBuffer creates an attribution buffer.
@@ -55,6 +59,7 @@ func NewAttributionBuffer(
 		pendingList: list.New(),
 		byCgroup:    make(map[uint64][]*list.Element),
 		outChan:     make(chan *telemetry.SecurityEvent, cfg.OutputChannelSize),
+		runDone:     make(chan struct{}),
 	}
 }
 
@@ -214,6 +219,66 @@ func (ab *AttributionBuffer) Flush() {
 	ab.ExpireStale(time.Now().Add(24 * time.Hour))
 }
 
+// StopAndDrain waits for the Run loop to finish (if started), flushes all pending events
+// with bounded emit blocking, and closes the output channel cleanly.
+func (ab *AttributionBuffer) StopAndDrain(timeout time.Duration) {
+	if ab.runStarted.Load() {
+		select {
+		case <-ab.runDone:
+		case <-time.After(timeout):
+		}
+	}
+	ab.FlushWithTimeout(timeout)
+	ab.CloseOutput()
+}
+
+// FlushWithTimeout drains all remaining pending events into outChan without dropping under backpressure.
+func (ab *AttributionBuffer) FlushWithTimeout(timeout time.Duration) {
+	ab.mu.Lock()
+	defer ab.mu.Unlock()
+
+	deadline := time.Now().Add(timeout)
+	for elem := ab.pendingList.Front(); elem != nil; {
+		next := elem.Next()
+		event := elem.Value.(*telemetry.SecurityEvent)
+		ab.pendingList.Remove(elem)
+		ab.cleanupCgroupIndex(event.CgroupID, elem)
+
+		info, state := ab.resolver.Resolve(event.CgroupID)
+		if state == telemetry.AttributionResolved || state == telemetry.AttributionHostConfirmed {
+			event.State = state
+			event.ContainerID = info.ID
+			event.ContainerName = info.Name
+			event.Image = info.Image
+			event.CgroupPath = info.CgroupPath
+			ab.accounting.AttributionResolved.Add(1)
+		} else {
+			event.State = telemetry.AttributionUnresolved
+			ab.accounting.AttributionUnresolved.Add(1)
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			ab.emit(event)
+		} else {
+			select {
+			case ab.outChan <- event:
+			case <-time.After(remaining):
+				ab.accounting.QueueOverflows.Add(1)
+			}
+		}
+		elem = next
+	}
+	ab.accounting.CurrentPendingQueueDepth.Store(uint64(ab.pendingList.Len()))
+}
+
+// CloseOutput closes the output channel exactly once after all producers and Run() have stopped.
+func (ab *AttributionBuffer) CloseOutput() {
+	ab.closeOnce.Do(func() {
+		close(ab.outChan)
+	})
+}
+
 func (ab *AttributionBuffer) emit(event *telemetry.SecurityEvent) {
 	select {
 	case ab.outChan <- event:
@@ -224,6 +289,9 @@ func (ab *AttributionBuffer) emit(event *telemetry.SecurityEvent) {
 
 // Run starts the reconciliation and lifecycle-driven resolution loops.
 func (ab *AttributionBuffer) Run(ctx context.Context) {
+	ab.runStarted.Store(true)
+	defer close(ab.runDone)
+
 	ticker := time.NewTicker(ab.cfg.ReconcileInterval)
 	defer ticker.Stop()
 
@@ -232,8 +300,6 @@ func (ab *AttributionBuffer) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Flush pending events as UNRESOLVED on shutdown
-			ab.ExpireStale(time.Now().Add(24 * time.Hour))
 			return
 
 		case update, ok := <-updates:
