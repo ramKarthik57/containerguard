@@ -47,11 +47,11 @@ All three `containerguard-g1` nodes report identical kernel `bootID` (`f0391710-
 ## 4. Regression Testing Results
 
 All 16 testable packages passed cleanly (`0` failures, `0` data races):
-- `test -z "$(gofmt -l internal/ cmd/)"` -> Exit `0` (`GOFMT=CLEAN`, [gofmt_check.log](../docs/evidence/gate_g1/logs/gofmt_check.log))
-- `go vet ./...` -> Exit `0` ([go_vet.log](../docs/evidence/gate_g1/logs/go_vet.log))
-- `go test -v -race -count=1 ./...` -> Exit `0` ([go_test_race.log](../docs/evidence/gate_g1/logs/go_test_race.log))
+- `test -z "$(gofmt -l internal/ cmd/)"` -> Exit `0` (`GOFMT=CLEAN`, `docs/evidence/gate_g1/logs/gofmt_check.log`)
+- `go vet ./...` -> Exit `0` (`docs/evidence/gate_g1/logs/go_vet.log`)
+- `go test -v -race -count=1 ./...` -> Exit `0` (`docs/evidence/gate_g1/logs/go_test_race.log`)
   - Includes new Gate G1 tests in [tenant_and_cgroup_test.go](../internal/k8s/tenant_and_cgroup_test.go) (`TestTenantMapperExplicitPriorityAndNoNamespaceAssumption`, `TestParseCgroupPathVariants`, `TestScanCgroupTreeRealInodes`), [resolver_test.go](../internal/k8s/resolver_test.go) (`TestK8sMultiWorkerMultiTenantLifecycleAndNoGuessing`, `TestDaemonSetNodeCgroupScopePreventsDuplicates`, `TestHybridResolverPreservesDockerDetectionAndSQLitePersistence`), and [main_test.go](../cmd/cg-web/main_test.go) (`TestWebKubernetesMetadataAndTenantPreset`).
-- `./scripts/build.sh && go build -o build/bin/cg-web ./cmd/cg-web` -> Exit `0` ([build.log](../docs/evidence/gate_g1/logs/build.log))
+- `./scripts/build.sh && go build -o build/bin/cg-web ./cmd/cg-web` -> Exit `0` (`docs/evidence/gate_g1/logs/build.log`)
 
 ---
 

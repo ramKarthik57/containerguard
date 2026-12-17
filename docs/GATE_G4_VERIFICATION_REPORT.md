@@ -16,7 +16,7 @@
 | **G4-004 — Concurrency & Lifecycle Safety** | Made eligibility check + `active[cid]` reservation atomic under `m.mu`; added genuinely concurrent 10-goroutine `sync.WaitGroup` test (`1` active, `9` rejected). | `TestContainmentConcurrentRequestsDryRunRollbackWatchdogAndReconcile` |
 | **G4-005 — Strict Eligibility Enforcement** | Required strict `vicOnset.After(srcOnset)` in [engine.go](../internal/correlation/engine.go), bounded `ActionTTL` (`[1s, 60s]`) and `CPUThrottleQuotaUSec` (`[1000, 500000]`), `MaxCorrelationAge`, `ApprovedAction`, and never-relax stricter quota check. | `TestContainmentAllSafetyPrerequisitesAndRejectionCases` |
 | **G4-006 — Audit Persistence Reliability** | Persisted `StatusIntentPending` before `ApplyCPUMax`; sink errors abort mutation and set `persistInval=true` blocking new actions. | `TestContainmentAllSafetyPrerequisitesAndRejectionCases` |
-| **G4-007 — Evidence & Dashboard Reporting** | Rebuilt `cg-web` and captured live `/api/containment` JSON (`available=true`, `count=1`) in `g4_run_20261217T_e2e_dryrun/cg_web_containment.json`; preserved `g4_run_20261217T_reversible` untouched. | [cg_web_containment.json](../docs/evidence/gate_g4/runs/g4_run_20261217T_e2e_dryrun/cg_web_containment.json) |
+| **G4-007 — Evidence & Dashboard Reporting** | Rebuilt `cg-web` and captured live `/api/containment` JSON (`available=true`, `count=1`) in `g4_run_20261217T_e2e_dryrun/cg_web_containment.json`; preserved `g4_run_20261217T_reversible` untouched. | `docs/evidence/gate_g4/runs/g4_run_20261217T_e2e_dryrun/cg_web_containment.json` |
 
 ---
 
