@@ -998,9 +998,13 @@ func (s *Server) handleCorrelations(w http.ResponseWriter, r *http.Request) {
 	srcTenantFilter := strings.TrimSpace(r.URL.Query().Get("source_tenant"))
 	affTenantFilter := strings.TrimSpace(r.URL.Query().Get("affected_tenant"))
 	runIDFilter := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	includeInvalid := strings.TrimSpace(r.URL.Query().Get("include_invalid")) == "1"
 
 	var clauses []string
 	var args []interface{}
+	if !includeInvalid && s.detectTableExists(s.db, "run_manifests") {
+		clauses = append(clauses, "run_id NOT IN (SELECT run_id FROM run_manifests WHERE status LIKE 'invalid%')")
+	}
 	if classFilter != "" {
 		clauses = append(clauses, "classification = ?")
 		args = append(args, classFilter)
@@ -1064,6 +1068,7 @@ func (s *Server) handleCorrelations(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"available":       true,
 		"count":           len(list),
+		"include_invalid": includeInvalid,
 		"correlations":    list,
 		"classifications": classes,
 		"tenants":         tenants,

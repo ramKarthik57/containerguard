@@ -27,42 +27,68 @@ const (
 	ConfidenceHigh   ConfidenceLevel = "high"
 )
 
+// WindowState represents the maturity of the correlation measurement window.
+type WindowState string
+
+const (
+	WindowPreliminary         WindowState = "preliminary"
+	WindowObservationComplete WindowState = "observation_complete"
+	WindowFinalized           WindowState = "finalized"
+	WindowIncompleteShutdown  WindowState = "incomplete_shutdown"
+)
+
+// RecoveryStatus explicitly tracks whether post-event recovery was measured.
+type RecoveryStatus string
+
+const (
+	RecoveryUnknown     RecoveryStatus = "unknown"
+	RecoveryIncomplete  RecoveryStatus = "incomplete"
+	RecoveryObserved    RecoveryStatus = "observed"
+	RecoveryNotObserved RecoveryStatus = "not_observed"
+)
+
 // Config configures the Gate G3 read-only cross-tenant correlation engine.
 type Config struct {
-	Enabled              bool
-	RunID                string
-	PreEventWindow       time.Duration
-	ObservationWindow    time.Duration
-	PostEventWindow      time.Duration
-	MinBaselineSamples   int
-	BaselineHistoryLimit int
-	MaxSampleAge         time.Duration
-	EvalInterval         time.Duration
-	ZScoreThreshold      float64
-	IORatioThreshold     float64
-	PSIThresholdPct      float64
-	ScoreThreshold       float64
-	SharedHostKernel     bool
-	SharedBlockDevice    bool
+	Enabled               bool
+	RunID                 string
+	PreEventWindow        time.Duration
+	ObservationWindow     time.Duration
+	PostEventWindow       time.Duration
+	LateArrivalGrace      time.Duration
+	MinBaselineSamples    int
+	MinObservationSamples int
+	MinRecoverySamples    int
+	BaselineHistoryLimit  int
+	MaxSampleAge          time.Duration
+	EvalInterval          time.Duration
+	ZScoreThreshold       float64
+	IORatioThreshold      float64
+	PSIThresholdPct       float64
+	ScoreThreshold        float64
+	SharedHostKernel      bool
+	SharedBlockDevice     bool
 }
 
 // DefaultConfig returns bounded, conservative Gate G3 correlation defaults.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:              true,
-		PreEventWindow:       10 * time.Second,
-		ObservationWindow:    6 * time.Second,
-		PostEventWindow:      6 * time.Second,
-		MinBaselineSamples:   3,
-		BaselineHistoryLimit: 120,
-		MaxSampleAge:         5 * time.Second,
-		EvalInterval:         1 * time.Second,
-		ZScoreThreshold:      2.5,
-		IORatioThreshold:     3.0,
-		PSIThresholdPct:      5.0,
-		ScoreThreshold:       0.45,
-		SharedHostKernel:     true,
-		SharedBlockDevice:    true,
+		Enabled:               true,
+		PreEventWindow:        10 * time.Second,
+		ObservationWindow:     6 * time.Second,
+		PostEventWindow:       6 * time.Second,
+		LateArrivalGrace:      1 * time.Second,
+		MinBaselineSamples:    3,
+		MinObservationSamples: 2,
+		MinRecoverySamples:    2,
+		BaselineHistoryLimit:  120,
+		MaxSampleAge:          30 * time.Second,
+		EvalInterval:          1 * time.Second,
+		ZScoreThreshold:       2.5,
+		IORatioThreshold:      3.0,
+		PSIThresholdPct:       5.0,
+		ScoreThreshold:        0.45,
+		SharedHostKernel:      true,
+		SharedBlockDevice:     true,
 	}
 }
 
@@ -133,17 +159,23 @@ type CorrelationRecord struct {
 	SharedBlockDevice bool     `json:"shared_block_device"`
 	SharedAxes        []string `json:"shared_axes,omitempty"`
 
-	SourcePrecedesAffected bool      `json:"source_precedes_affected"`
-	RecoveryObserved       bool      `json:"recovery_observed"`
-	TriggerKind            string    `json:"trigger_kind"` // "security_alert", "exec_event", "resource_anomaly"
-	TriggerEventSeq        uint64    `json:"trigger_event_seq,omitempty"`
-	TriggerAlertID         string    `json:"trigger_alert_id,omitempty"`
-	TriggerRuleID          string    `json:"trigger_rule_id,omitempty"`
-	TriggerExecPath        string    `json:"trigger_exec_path,omitempty"`
-	TriggerTimestamp       time.Time `json:"trigger_timestamp"`
+	SourcePrecedesAffected    bool           `json:"source_precedes_affected"`
+	RecoveryObserved          bool           `json:"recovery_observed"`
+	WindowState               WindowState    `json:"window_state"`
+	RecoveryStatus            RecoveryStatus `json:"recovery_status"`
+	SourceHypothesis          string         `json:"source_hypothesis"`
+	TargetAttributionEligible bool           `json:"target_attribution_eligible"`
+	TriggerKind               string         `json:"trigger_kind"` // "security_alert", "exec_event", "resource_anomaly"
+	TriggerEventSeq           uint64         `json:"trigger_event_seq,omitempty"`
+	TriggerAlertID            string         `json:"trigger_alert_id,omitempty"`
+	TriggerRuleID             string         `json:"trigger_rule_id,omitempty"`
+	TriggerExecPath           string         `json:"trigger_exec_path,omitempty"`
+	TriggerTimestamp          time.Time      `json:"trigger_timestamp"`
 
 	Window                  MeasurementWindow  `json:"window"`
 	Deviations              []MetricDeviation  `json:"deviations"`
+	SourceSampleIDs         []string           `json:"source_sample_ids,omitempty"`
+	AffectedSampleIDs       []string           `json:"affected_sample_ids,omitempty"`
 	ScoreBreakdown          map[string]float64 `json:"score_breakdown"`
 	EvidenceSummary         string             `json:"evidence_summary"`
 	AlternativeExplanations []string           `json:"alternative_explanations"`

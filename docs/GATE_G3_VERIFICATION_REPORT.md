@@ -1,8 +1,20 @@
 # ContainerGuard Gate G3 Verification Report
-**Phase / Gate:** Gate G3 — Cross-Tenant Impact Correlation  
+**Phase / Gate:** Gate G3 Closure — Cross-Tenant Impact Correlation  
 **Branch:** `first-review`  
-**Preserved Checkpoints:** Gate G2 Closure `6a0edf23c7d8b5ec356d12db4900e3030549338b`, Gate G2 Initial `4207ffd`, Gate G1 Closure `cbc67cf`, Gate G1 Initial `432f6e3`, Gate G0 `48b76c9`, `master` / `origin/master` `e3834f6`, Frozen Phase I Milestone `b8f70f5`  
+**Preserved Checkpoints:** Initial Gate G3 `276fe238246013469c4e1b60d84b0003fe1e25c9`, Gate G2 Closure `6a0edf23c7d8b5ec356d12db4900e3030549338b`, Gate G2 Initial `4207ffd`, Gate G1 Closure `cbc67cf`, Gate G1 Initial `432f6e3`, Gate G0 `48b76c9`, `master` / `origin/master` `e3834f6`, Frozen Phase I Milestone `b8f70f5`  
 **Posture:** Asynchronous read-only correlation, `mode: audit`, stage-disabled containment, loopback-only dashboard & Prometheus (`127.0.0.1`)
+
+---
+
+## 0. Gate G3 Closure Register (`G3-001` through `G3-005`)
+
+| Finding | Resolution Implemented | Verification & Evidence |
+| :--- | :--- | :--- |
+| **G3-001 — Source vs Affected Directionality** | Separated `summarizeDemandExpansion` (CPU/IO/Mem growth) from `summarizeDeprivation` (PSI/throttling/CPU-drop) in [engine.go](file:///home/ram/ebpf-smoke-test/internal/correlation/engine.go); added `SourceHypothesis` and `TargetAttributionEligible`. Pressure/throttling/CPU-drop alone never triggers `resource_anomaly` or `potential_resource_contention`. | `TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow`, `g3_run_20261217T_closure` (`0` reverse contention records; `alpha->beta` `high` `0.882`) |
+| **G3-002 — Observation & Recovery Completeness** | Added `WindowState` (`preliminary`, `observation_complete`, `finalized`, `incomplete_shutdown`), `RecoveryStatus` (`unknown`, `incomplete`, `observed`, `not_observed`), `LateArrivalGrace`, and `MinObservationSamples`/`MinRecoverySamples`. Incomplete windows never boost confidence or `t_alignment`. | `TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow`, `g3_run_20261217T_closure` (`window_state=finalized`, `recovery_status=observed`) |
+| **G3-003 — End-to-End Irreversible Run Validity** | Made `invalid_*` statuses irreversible in `UpsertRunManifest` ([sqlite.go](file:///home/ram/ebpf-smoke-test/internal/storage/sqlite.go)), propagated sink invalidations directly to `corrEngine.MarkRunInvalidated`, finalized validity after drain + queue-drop checks in [main.go](file:///home/ram/ebpf-smoke-test/cmd/containerguard/main.go), and excluded `invalid_*` runs by default in `/api/correlations` ([cg-web](file:///home/ram/ebpf-smoke-test/cmd/cg-web/main.go)). | `TestSplitWriteAfterSQLiteInvalidatesRunAndShutdownTimeoutRejects`, `run_manifests.status=valid` |
+| **G3-004 — Evidence Eligibility & Sample Provenance** | Enforced `MaxSampleAge` in [baseline.go](file:///home/ram/ebpf-smoke-test/internal/correlation/baseline.go), `isTrustedTenantProvenance` in [engine.go](file:///home/ram/ebpf-smoke-test/internal/correlation/engine.go), primary CPU-rate domain completeness (`EffectivePreSamples`/`Obs`/`Rec`), and persisted `SourceSampleIDs`/`AffectedSampleIDs`. | `TestValidateEligibilityPerDomainIndependentOfGlobalFlag`, `g3_run_20261217T_closure` |
+| **G3-005 — Reproducibility & Per-Pair Latency** | Preserved all three original G3 runs (`g3_run_20261217T_baseline`, `_contention`, `_cpu_contention`) untouched; added `g3_run_20261217T_closure`; fixed per-pair `pairStart := time.Now()` timing (`avg = 61.9 µs`, `max = 100 µs`). | [ground_truth_and_evaluation.txt](file:///home/ram/ebpf-smoke-test/docs/evidence/gate_g3/runs/g3_run_20261217T_closure/ground_truth_and_evaluation.txt) |
 
 ---
 
@@ -23,7 +35,11 @@
 Three separate, non-overlapping experimental runs are preserved under `docs/evidence/gate_g3/runs/`:
 1. **`g3_run_20261217T_baseline`** (bounded `800m` CPU + `10 MiB` fsync burst on `16`-core / NVMe host -> neighbor probe unaffected `10.8 -> 15.6 ms`, `vic_w1_throt=0`): Engine refused false accusation cleanly (`unrelated_or_independent`; `0` idle false positives).
 2. **`g3_run_20261217T_contention`** (`2.75 GB` bounded fsync write burst -> host NVMe absorbed burst at `~550 MB/s` with `vic_w1_io_psi=8,446 µs` and flat latency `12.7 -> 12.1 ms`): Engine honestly kept `unrelated_or_independent` (`s_vic=0.00`).
-3. **`g3_run_20261217T_cpu_contention`** (bounded `taskset -c 0` CFS runqueue contention on `1/16 = 6.25%` host CPU capacity while `g3-beta-remote-w2` stayed on core `2` of `worker2`):
+3. **`g3_run_20261217T_cpu_contention`** (Initial Gate G3 shared-core CFS run, preserved untouched).
+4. **`g3_run_20261217T_closure`** (Gate G3 closure run with `500m` victim quota, `12s` full recovery window, `WindowFinalized`, and `G3-001`–`G3-005` fixes):
+   - **Co-located `beta-payments` (`g3-beta-victim-w1`, `worker`):** Probe latency `31.1 ms -> 83.6 ms` (**+168.8%**, max `110 ms`) -> **`31.1 ms`** full recovery; `potential_resource_contention` (`confidence=high`, `index=0.882`, `window_state=finalized`, `recovery_status=observed`, `target_attribution_eligible=true`), **`0`** reverse contention records.
+   - **Separate-Node Control (`g3-beta-remote-w2`, `worker2`):** `30.0 ms -> 32.2 ms -> 30.5 ms` (`unrelated_or_independent`, `index=0.26`).
+   - **5-Sink Parity & Per-Pair Latency:** `events=1,770`, `alerts=5`, `mitigations=5`, `resource_samples=552`, `correlations=16`, `run_manifest=valid`, per-pair `min=38 µs`, `avg=61.9 µs`, `max=100 µs`.
 
 ### 2.1 Labelled Scenario & Independent Ground-Truth Evidence (`g3_run_20261217T_cpu_contention`)
 

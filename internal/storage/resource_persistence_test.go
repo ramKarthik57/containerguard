@@ -212,6 +212,14 @@ func TestSplitWriteAfterSQLiteInvalidatesRunAndShutdownTimeoutRejects(t *testing
 	if st != "invalid_split_write" {
 		t.Fatalf("expected manifest status invalid_split_write, got %q (reason=%s)", st, invReason)
 	}
+	// G3-003: Subsequent "valid" update must NEVER overwrite an earlier invalid_* status
+	if err := store.UpsertRunManifest(runID, "valid", ""); err != nil {
+		t.Fatal(err)
+	}
+	stAfter, _, _, _ := store.GetRunManifest(runID)
+	if stAfter != "invalid_split_write" {
+		t.Fatalf("G3-003 violation: valid update overwrote invalid status to %q", stAfter)
+	}
 
 	// Subsequent writes to invalidated sink fail closed
 	sample2 := *sample

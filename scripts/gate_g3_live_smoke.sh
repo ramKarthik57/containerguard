@@ -131,7 +131,7 @@ spec:
           cpu: "50m"
           memory: "24Mi"
         limits:
-          cpu: "200m"
+          cpu: "500m"
           memory: "64Mi"
 ---
 apiVersion: v1
@@ -162,7 +162,7 @@ spec:
           cpu: "50m"
           memory: "24Mi"
         limits:
-          cpu: "200m"
+          cpu: "500m"
           memory: "64Mi"
 EOF
 
@@ -243,9 +243,9 @@ snap_raw_cgroup "burst_after_src" "$CG_SRC" "$RAW_GT"
 snap_raw_cgroup "burst_after_vic_w1" "$CG_VIC" "$RAW_GT"
 snap_raw_cgroup "burst_after_rem_w2" "$CG_REM" "$RAW_GT"
 
-# Recovery observation window (~7s)
+# Recovery observation window (~12s to complete ObservationWindow 5s + PostEventWindow 5s + LateArrivalGrace 1s)
 echo "PHASE_3_RECOVERY_START=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MARKERS"
-sleep 7.0
+sleep 12.0
 echo "PHASE_3_RECOVERY_END=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MARKERS"
 
 # Scenario 4: Container restart on g3-alpha-sibling (identity discontinuity & missing window handling)
@@ -377,7 +377,15 @@ for label, lst in [("SAME_TENANT(alpha-src->alpha-sib)", same_tenant), ("CROSS_T
 assert len(idle_neg) == 0, f"False positive contention on benign idle shell alert: {idle_neg}"
 assert any(x["classification"] == "same_tenant_activity" for x in same_tenant), f"Expected same_tenant_activity, got {same_tenant}"
 assert len(diff_node_cross) > 0 and all(x["classification"] != "potential_resource_contention" for x in diff_node_cross), f"Worker2 cross-node pair wrongly marked same-node contention: {diff_node_cross}"
-assert any(x["classification"] == "potential_resource_contention" for x in same_node_cross), f"Expected potential_resource_contention on co-located shared-core beta victim, got {same_node_cross}"
+assert any(
+    x["classification"] == "potential_resource_contention"
+    and x["window_state"] == "finalized"
+    and x["recovery_status"] == "observed"
+    and x["target_attribution_eligible"] is True
+    for x in same_node_cross
+), f"Expected finalized potential_resource_contention with target_attribution_eligible=True on co-located beta victim, got {same_node_cross}"
+rev_contention = [c for c in corrs if c["source"]["container_id"] == cid_vic and c["classification"] == "potential_resource_contention"]
+assert len(rev_contention) == 0, f"G3-001 violation: reverse victim->source classified as contention: {rev_contention}"
 eval_us = [c["eval_duration_usec"] for c in corrs if c.get("eval_duration_usec", 0) > 0]
 print(f"EVAL_LATENCY_USEC: min={min(eval_us) if eval_us else 0} avg={sum(eval_us)/len(eval_us) if eval_us else 0:.1f} max={max(eval_us) if eval_us else 0}")
 PY

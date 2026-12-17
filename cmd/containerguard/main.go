@@ -430,6 +430,9 @@ func main() {
 		if sqlCorrStore != nil {
 			corrSink.SetInvalidationHook(func(id, status, reason string) {
 				_ = sqlCorrStore.UpsertRunManifest(id, status, reason)
+				if corrEngine != nil {
+					corrEngine.MarkRunInvalidated(reason)
+				}
 			})
 		}
 
@@ -476,6 +479,8 @@ func main() {
 				cAcc := corrEngine.SnapshotAccounting()
 				if splitInv, splitRsn := corrSink.IsSplitWriteInvalidated(); splitInv && sqlCorrStore != nil {
 					_ = sqlCorrStore.UpsertRunManifest(activePolicy.Resource.RunID, "invalid_split_write", splitRsn)
+				} else if (cAcc.QueueDrops > 0 || cAcc.PersistenceFailures > 0) && sqlCorrStore != nil {
+					_ = sqlCorrStore.UpsertRunManifest(activePolicy.Resource.RunID, "invalid_correlation_drop", fmt.Sprintf("queue_drops=%d persistence_failures=%d", cAcc.QueueDrops, cAcc.PersistenceFailures))
 				}
 				cJSON, _ := json.Marshal(cAcc)
 				log.Printf("[correlation] Final engine accounting: %s", string(cJSON))
@@ -512,6 +517,9 @@ func main() {
 		if sqlManifestStore != nil {
 			resSink.SetInvalidationHook(func(id, status, reason string) {
 				_ = sqlManifestStore.UpsertRunManifest(id, status, reason)
+				if corrEngine != nil {
+					corrEngine.MarkRunInvalidated(reason)
+				}
 			})
 		}
 

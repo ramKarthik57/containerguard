@@ -194,7 +194,7 @@ func TestCorrelationNegativeIdleAlertAndInsufficientTelemetry(t *testing.T) {
 		},
 	})
 
-	recs := eng.EvaluateDue(t0.Add(5*time.Second), false)
+	recs := eng.EvaluateDue(t0.Add(12*time.Second), false)
 	byAff := map[string]CorrelationRecord{}
 	for _, r := range recs {
 		if r.Source.ContainerID == "cid-idle-src" {
@@ -259,5 +259,91 @@ func TestCorrelationMultiSinkExclusiveAndSplitWrite(t *testing.T) {
 	err = sBad.WriteCorrelation(&CorrelationRecord{CorrelationID: "c1", RunID: "r1"})
 	if !errors.Is(err, ErrSplitWriteInvalidated) || !hookCalled {
 		t.Fatalf("expected ErrSplitWriteInvalidated and invalidation hook, got err=%v hookCalled=%v", err, hookCalled)
+	}
+}
+
+func TestCorrelationReverseDirectionPressureOnlyNeverBlamedAndIncompleteWindow(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RunID = "test_g3_dir"
+	cfg.PreEventWindow = 6 * time.Second
+	cfg.ObservationWindow = 4 * time.Second
+	cfg.PostEventWindow = 4 * time.Second
+	cfg.LateArrivalGrace = 1 * time.Second
+	cfg.MinBaselineSamples = 3
+
+	eng := NewEngine(cfg, &memSink{})
+	t0 := time.Date(2026, 12, 17, 11, 20, 0, 0, time.UTC)
+
+	for sec := -6; sec <= 9; sec++ {
+		ts := t0.Add(time.Duration(sec) * time.Second)
+		if sec >= 0 && sec <= 4 {
+			// Alpha expands CPU demand (0.03 -> 0.80 cores) & PSI
+			eng.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.80, 0, 90.0, 0))
+			// Beta is starved: CPU cores DROP (0.15 -> 0.12) while CPU PSI spikes (10 -> 30%)
+			eng.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.12, 0, 30.0, 0))
+		} else {
+			eng.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.03, 0, 4.0, 0))
+			eng.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.15, 0, 10.0, 0))
+		}
+	}
+
+	// Simulate BOTH alerts/triggers: alpha security alert AND beta pressure-only alert
+	eng.IngestAlertDirect(detection.Alert{
+		ID: "al-alpha", RuleID: "CG-RULE-002", Timestamp: t0,
+		Event: &telemetry.SecurityEvent{SeqNum: 1, ContainerID: "cid-alpha", Filename: "/tmp/noisy.sh"},
+	})
+	eng.IngestAlertDirect(detection.Alert{
+		ID: "al-beta", RuleID: "CG-RULE-003", Timestamp: t0.Add(1 * time.Second),
+		Event: &telemetry.SecurityEvent{SeqNum: 2, ContainerID: "cid-beta", Filename: "/bin/sh"},
+	})
+
+	// 1. Verify incomplete forceFlush at t0+5s marks WindowObservationComplete / RecoveryIncomplete and TargetAttributionEligible=false
+	premature := eng.EvaluateDue(t0.Add(5*time.Second), true)
+	for _, r := range premature {
+		if r.TargetAttributionEligible {
+			t.Fatalf("expected TargetAttributionEligible=false during incomplete window flush, got true on %+v", r)
+		}
+		if r.Source.ContainerID == "cid-beta" && r.Classification == ClassPotentialResourceContention {
+			t.Fatalf("G3-001 violation: pressure-only victim cid-beta classified as contention source!")
+		}
+	}
+
+	// 2. Finalized evaluation after full Observation+PostEvent+Grace
+	eng2 := NewEngine(cfg, &memSink{})
+	for sec := -6; sec <= 9; sec++ {
+		ts := t0.Add(time.Duration(sec) * time.Second)
+		if sec >= 0 && sec <= 4 {
+			eng2.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.80, 0, 90.0, 0))
+			eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.12, 0, 30.0, 0))
+		} else {
+			eng2.IngestSampleDirect(makeSample("cid-alpha", "g3-alpha-source", "worker1", "alpha-corp", ts, 0.03, 0, 4.0, 0))
+			eng2.IngestSampleDirect(makeSample("cid-beta", "g3-beta-victim", "worker1", "beta-payments", ts, 0.15, 0, 10.0, 0))
+		}
+	}
+	eng2.IngestAlertDirect(detection.Alert{
+		ID: "al-alpha", RuleID: "CG-RULE-002", Timestamp: t0,
+		Event: &telemetry.SecurityEvent{SeqNum: 1, ContainerID: "cid-alpha", Filename: "/tmp/noisy.sh"},
+	})
+	eng2.IngestAlertDirect(detection.Alert{
+		ID: "al-beta", RuleID: "CG-RULE-003", Timestamp: t0.Add(1 * time.Second),
+		Event: &telemetry.SecurityEvent{SeqNum: 2, ContainerID: "cid-beta", Filename: "/bin/sh"},
+	})
+
+	finalRecs := eng2.EvaluateDue(t0.Add(10*time.Second), false)
+	var fwd, rev *CorrelationRecord
+	for i := range finalRecs {
+		r := &finalRecs[i]
+		if r.Source.ContainerID == "cid-alpha" && r.Affected.ContainerID == "cid-beta" {
+			fwd = r
+		}
+		if r.Source.ContainerID == "cid-beta" && r.Affected.ContainerID == "cid-alpha" {
+			rev = r
+		}
+	}
+	if fwd == nil || fwd.Classification != ClassPotentialResourceContention || !fwd.TargetAttributionEligible || fwd.WindowState != WindowFinalized || fwd.RecoveryStatus != RecoveryObserved {
+		t.Fatalf("expected finalized potential_resource_contention with TargetAttributionEligible=true for alpha->beta, got %+v", fwd)
+	}
+	if rev == nil || rev.Classification == ClassPotentialResourceContention || rev.TargetAttributionEligible || rev.SourceHypothesis != "pressure_only_victim" {
+		t.Fatalf("G3-001 violation: reverse beta->alpha must NOT be contention source, got %+v", rev)
 	}
 }

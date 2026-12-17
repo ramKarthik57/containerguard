@@ -66,6 +66,15 @@ func NewEngine(cfg Config, sink Sink) *Engine {
 	if cfg.MinBaselineSamples < 2 {
 		cfg.MinBaselineSamples = def.MinBaselineSamples
 	}
+	if cfg.MinObservationSamples <= 0 {
+		cfg.MinObservationSamples = def.MinObservationSamples
+	}
+	if cfg.MinRecoverySamples <= 0 {
+		cfg.MinRecoverySamples = def.MinRecoverySamples
+	}
+	if cfg.LateArrivalGrace < 0 {
+		cfg.LateArrivalGrace = def.LateArrivalGrace
+	}
 	if cfg.BaselineHistoryLimit <= 0 {
 		cfg.BaselineHistoryLimit = def.BaselineHistoryLimit
 	}
@@ -245,36 +254,28 @@ func (e *Engine) ingestSample(s resource.ResourceSample) {
 		return
 	}
 
-	// Quick rising-edge pre-trigger check against prior recent eligible samples of same container
+	// Quick rising-edge pre-trigger check against prior recent eligible samples of same container.
+	// G3-001: Only resource DEMAND expansion (CPU cores or IO write throughput) can trigger an autonomous
+	// resource_anomaly; PSI/throttling alone is deprivation, NEVER a contention source trigger.
 	priorPre := computeWindowStats(hist.samples, resource.DomainCPU,
 		s.Timestamp.Add(-e.cfg.PreEventWindow), s.Timestamp.Add(-time.Millisecond),
+		s.Timestamp, e.cfg.MaxSampleAge,
 		s.Generation, s.ContainerID, true, false,
 		func(rs *resource.ResourceSample) float64 { return rs.CPU.CoresConsumed })
 	priorIO := computeWindowStats(hist.samples, resource.DomainIO,
 		s.Timestamp.Add(-e.cfg.PreEventWindow), s.Timestamp.Add(-time.Millisecond),
+		s.Timestamp, e.cfg.MaxSampleAge,
 		s.Generation, s.ContainerID, true, false,
 		func(rs *resource.ResourceSample) float64 { return rs.IO.WriteBytesPerSec })
-	priorCPUPSI := computeWindowStats(hist.samples, resource.DomainCPUPSI,
-		s.Timestamp.Add(-e.cfg.PreEventWindow), s.Timestamp.Add(-time.Millisecond),
-		s.Generation, s.ContainerID, true, false,
-		func(rs *resource.ResourceSample) float64 { return rs.CPUPressure.Some.IntervalPressurePct })
-	priorIOPSI := computeWindowStats(hist.samples, resource.DomainIOPSI,
-		s.Timestamp.Add(-e.cfg.PreEventWindow), s.Timestamp.Add(-time.Millisecond),
-		s.Generation, s.ContainerID, true, false,
-		func(rs *resource.ResourceSample) float64 { return rs.IOPressure.Some.IntervalPressurePct })
 
-	cpuSpike := s.CPU.Status == resource.StatusAvailable && s.CPU.HasValidDelta &&
+	cpuDemandSpike := s.CPU.Status == resource.StatusAvailable && s.CPU.HasValidDelta &&
 		priorPre.Eligible >= 2 && s.CPU.CoresConsumed >= 0.08 &&
 		s.CPU.CoresConsumed >= math.Max(priorPre.Mean*2.5, priorPre.Mean+0.06)
-	ioSpike := s.IO.Status == resource.StatusAvailable && s.IO.HasValidDelta &&
+	ioDemandSpike := s.IO.Status == resource.StatusAvailable && s.IO.HasValidDelta &&
 		priorIO.Eligible >= 2 && s.IO.WriteBytesPerSec >= 1024*1024 &&
 		s.IO.WriteBytesPerSec >= math.Max(priorIO.Mean*e.cfg.IORatioThreshold, 1024*1024)
-	cpuPsiSpike := s.CPUPressure.Status == resource.StatusAvailable && s.CPUPressure.Some != nil && s.CPUPressure.Some.HasValidDelta &&
-		priorCPUPSI.Eligible >= 2 && s.CPUPressure.Some.IntervalPressurePct >= priorCPUPSI.Mean+e.cfg.PSIThresholdPct
-	ioPsiSpike := s.IOPressure.Status == resource.StatusAvailable && s.IOPressure.Some != nil && s.IOPressure.Some.HasValidDelta &&
-		priorIOPSI.Eligible >= 2 && s.IOPressure.Some.IntervalPressurePct >= priorIOPSI.Mean+0.5
 
-	if cpuSpike || ioSpike || cpuPsiSpike || ioPsiSpike {
+	if cpuDemandSpike || ioDemandSpike {
 		e.lastTriggerByID[s.ContainerID] = s.Timestamp
 		e.appendTriggerLocked(triggerEvent{
 			Kind:      "resource_anomaly",
@@ -328,8 +329,8 @@ func (e *Engine) appendTriggerLocked(tr triggerEvent) {
 	e.triggers = append(e.triggers, tr)
 }
 
-// EvaluateDue evaluates any queued triggers whose observation window has matured against watermark now
-// (or all un-evaluated triggers when forceFlush=true during controlled shutdown).
+// EvaluateDue evaluates any queued triggers whose full measurement horizon (ObservationWindow + PostEventWindow + LateArrivalGrace)
+// has matured against watermark now, OR all un-evaluated triggers when forceFlush=true during controlled shutdown.
 func (e *Engine) EvaluateDue(now time.Time, forceFlush bool) []CorrelationRecord {
 	e.mu.Lock()
 	var dueIdx []int
@@ -337,7 +338,8 @@ func (e *Engine) EvaluateDue(now time.Time, forceFlush bool) []CorrelationRecord
 		if e.triggers[i].Evaluated {
 			continue
 		}
-		if forceFlush || !now.Before(e.triggers[i].Timestamp.Add(e.cfg.ObservationWindow)) {
+		finalizeDeadline := e.triggers[i].Timestamp.Add(e.cfg.ObservationWindow + e.cfg.PostEventWindow + e.cfg.LateArrivalGrace)
+		if forceFlush || !now.Before(finalizeDeadline) {
 			dueIdx = append(dueIdx, i)
 		}
 	}
@@ -367,7 +369,7 @@ func (e *Engine) EvaluateDue(now time.Time, forceFlush bool) []CorrelationRecord
 
 	var emitted []CorrelationRecord
 	for _, tr := range dueTriggers {
-		recs := e.evaluateTrigger(tr, histSnap, now, inv, invR)
+		recs := e.evaluateTrigger(tr, histSnap, now, forceFlush, inv, invR)
 		for _, rec := range recs {
 			if e.persistAndRecord(rec) {
 				emitted = append(emitted, rec)
@@ -381,6 +383,7 @@ func (e *Engine) evaluateTrigger(
 	tr triggerEvent,
 	histSnap map[string]*containerHistory,
 	now time.Time,
+	forceFlush bool,
 	runInv bool,
 	invReason string,
 ) []CorrelationRecord {
@@ -422,7 +425,7 @@ func (e *Engine) evaluateTrigger(
 		return nil
 	}
 
-	srcDevs, srcPreCnt, srcObsCnt, srcRecCnt := e.computeSubjectDeviations("source", srcHist.samples, srcRef, w)
+	srcDevs, srcPreCnt, srcObsCnt, srcRecCnt, srcIDs := e.computeSubjectDeviations("source", srcHist.samples, srcRef, w, now)
 	w.EffectivePreSamples = srcPreCnt
 	w.EffectiveObsSamples = srcObsCnt
 	w.EffectiveRecSamples = srcRecCnt
@@ -442,6 +445,7 @@ func (e *Engine) evaluateTrigger(
 
 	var results []CorrelationRecord
 	for _, vcid := range candidateIDs {
+		pairStart := time.Now()
 		vicHist := histSnap[vcid]
 		vicSample, vicFound := pickReferenceSample(vicHist.samples, t0, w.ObservationEnd)
 		vicRef := vicHist.ref
@@ -465,14 +469,14 @@ func (e *Engine) evaluateTrigger(
 			continue
 		}
 
-		vicDevs, vPre, vObs, vRec := e.computeSubjectDeviations("affected", vicHist.samples, vicRef, w)
+		vicDevs, vPre, vObs, vRec, vicIDs := e.computeSubjectDeviations("affected", vicHist.samples, vicRef, w, now)
 		pairWin := w
 		pairWin.EffectivePreSamples = minInt(srcPreCnt, vPre)
 		pairWin.EffectiveObsSamples = minInt(srcObsCnt, vObs)
 		pairWin.EffectiveRecSamples = minInt(srcRecCnt, vRec)
 
-		rec := e.assessPair(tr, srcRef, srcHist.samples, srcDevs, vicRef, vicHist.samples, vicDevs, pairWin, now, runInv, invReason)
-		rec.EvalDurationUSec = time.Since(evalStart).Microseconds()
+		rec := e.assessPair(tr, srcRef, srcHist.samples, srcDevs, srcIDs, vicRef, vicHist.samples, vicDevs, vicIDs, pairWin, now, forceFlush, runInv, invReason)
+		rec.EvalDurationUSec = time.Since(pairStart).Microseconds()
 		results = append(results, rec)
 	}
 
@@ -489,46 +493,66 @@ func (e *Engine) evaluateTrigger(
 	return results
 }
 
-func (e *Engine) computeSubjectDeviations(subject string, samples []resource.ResourceSample, ref WorkloadRef, w MeasurementWindow) ([]MetricDeviation, int, int, int) {
-	cpuDev := buildDeviation(subject, samples, resource.DomainCPU, "cpu_cores", "cores", e.cfg.MinBaselineSamples, 0.005, ref.Generation, ref.ContainerID, true, false, w,
+func (e *Engine) computeSubjectDeviations(subject string, samples []resource.ResourceSample, ref WorkloadRef, w MeasurementWindow, now time.Time) ([]MetricDeviation, int, int, int, []string) {
+	// G3-004: Enforce MaxSampleAge relative to evaluation reference time `now` (bounded so historical windows
+	// within PreEventWindow + ObservationWindow + PostEventWindow + LateArrivalGrace + MaxSampleAge are admissible).
+	maxAge := e.cfg.PreEventWindow + e.cfg.ObservationWindow + e.cfg.PostEventWindow + e.cfg.LateArrivalGrace + e.cfg.MaxSampleAge
+
+	cpuDev := buildDeviation(subject, samples, resource.DomainCPU, "cpu_cores", "cores", e.cfg.MinBaselineSamples, 0.005, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return s.CPU.CoresConsumed })
-	throtDev := buildDeviation(subject, samples, resource.DomainCPU, "cpu_throttled", "periods/tick", e.cfg.MinBaselineSamples, 0.5, ref.Generation, ref.ContainerID, true, false, w,
+	throtDev := buildDeviation(subject, samples, resource.DomainCPU, "cpu_throttled", "periods/tick", e.cfg.MinBaselineSamples, 0.5, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return float64(s.CPU.DeltaNrThrottled) })
-	ioDev := buildDeviation(subject, samples, resource.DomainIO, "io_write_bps", "bytes/s", e.cfg.MinBaselineSamples, 256*1024, ref.Generation, ref.ContainerID, true, false, w,
+	ioDev := buildDeviation(subject, samples, resource.DomainIO, "io_write_bps", "bytes/s", e.cfg.MinBaselineSamples, 256*1024, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return s.IO.WriteBytesPerSec })
-	cpuPSIDev := buildDeviation(subject, samples, resource.DomainCPUPSI, "cpu_psi_some", "%", e.cfg.MinBaselineSamples, 1.0, ref.Generation, ref.ContainerID, true, false, w,
+	cpuPSIDev := buildDeviation(subject, samples, resource.DomainCPUPSI, "cpu_psi_some", "%", e.cfg.MinBaselineSamples, 1.0, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return s.CPUPressure.Some.IntervalPressurePct })
-	ioPSIDev := buildDeviation(subject, samples, resource.DomainIOPSI, "io_psi_some", "%", e.cfg.MinBaselineSamples, 0.25, ref.Generation, ref.ContainerID, true, false, w,
+	ioPSIDev := buildDeviation(subject, samples, resource.DomainIOPSI, "io_psi_some", "%", e.cfg.MinBaselineSamples, 0.25, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return s.IOPressure.Some.IntervalPressurePct })
-	memDev := buildDeviation(subject, samples, resource.DomainMemory, "memory_current", "bytes", e.cfg.MinBaselineSamples, 1024*1024, ref.Generation, ref.ContainerID, false, true, w,
+	memDev := buildDeviation(subject, samples, resource.DomainMemory, "memory_current", "bytes", e.cfg.MinBaselineSamples, 1024*1024, now, maxAge, ref.Generation, ref.ContainerID, false, true, w,
 		func(s *resource.ResourceSample) float64 { return float64(s.Memory.CurrentBytes) })
-	memPSIDev := buildDeviation(subject, samples, resource.DomainMemPSI, "memory_psi_some", "%", e.cfg.MinBaselineSamples, 0.5, ref.Generation, ref.ContainerID, true, false, w,
+	memPSIDev := buildDeviation(subject, samples, resource.DomainMemPSI, "memory_psi_some", "%", e.cfg.MinBaselineSamples, 0.5, now, maxAge, ref.Generation, ref.ContainerID, true, false, w,
 		func(s *resource.ResourceSample) float64 { return s.MemoryPressure.Some.IntervalPressurePct })
 
 	devs := []MetricDeviation{cpuDev, throtDev, ioDev, cpuPSIDev, ioPSIDev, memDev, memPSIDev}
 
-	// Effective sample counts measured across primary CPU/Memory availability
-	preMem := computeWindowStats(samples, resource.DomainMemory, w.PreEventStart, w.PreEventEnd, ref.Generation, ref.ContainerID, false, true,
-		func(s *resource.ResourceSample) float64 { return float64(s.Memory.CurrentBytes) })
-	obsMem := computeWindowStats(samples, resource.DomainMemory, w.ObservationStart, w.ObservationEnd, ref.Generation, ref.ContainerID, false, true,
-		func(s *resource.ResourceSample) float64 { return float64(s.Memory.CurrentBytes) })
-	recMem := computeWindowStats(samples, resource.DomainMemory, w.RecoveryStart, w.RecoveryEnd, ref.Generation, ref.ContainerID, false, true,
-		func(s *resource.ResourceSample) float64 { return float64(s.Memory.CurrentBytes) })
-	return devs, preMem.Eligible, obsMem.Eligible, recMem.Eligible
+	// G3-004: Effective sample coverage & reproducible sample IDs measured from primary CPU rate domain (not memory gauge)
+	preCPU := computeWindowStats(samples, resource.DomainCPU, w.PreEventStart, w.PreEventEnd, now, maxAge, ref.Generation, ref.ContainerID, true, false,
+		func(s *resource.ResourceSample) float64 { return s.CPU.CoresConsumed })
+	obsCPU := computeWindowStats(samples, resource.DomainCPU, w.ObservationStart, w.ObservationEnd, now, maxAge, ref.Generation, ref.ContainerID, true, false,
+		func(s *resource.ResourceSample) float64 { return s.CPU.CoresConsumed })
+	recCPU := computeWindowStats(samples, resource.DomainCPU, w.RecoveryStart, w.RecoveryEnd, now, maxAge, ref.Generation, ref.ContainerID, true, false,
+		func(s *resource.ResourceSample) float64 { return s.CPU.CoresConsumed })
+
+	var idList []string
+	idList = append(idList, preCPU.SampleIDs...)
+	idList = append(idList, obsCPU.SampleIDs...)
+	idList = append(idList, recCPU.SampleIDs...)
+	return devs, preCPU.Eligible, obsCPU.Eligible, recCPU.Eligible, sortStrings(idList)
 }
 
 func (e *Engine) assessPair(
 	tr triggerEvent,
-	srcRef WorkloadRef, srcSamples []resource.ResourceSample, srcDevs []MetricDeviation,
-	vicRef WorkloadRef, vicSamples []resource.ResourceSample, vicDevs []MetricDeviation,
+	srcRef WorkloadRef, srcSamples []resource.ResourceSample, srcDevs []MetricDeviation, srcSampleIDs []string,
+	vicRef WorkloadRef, vicSamples []resource.ResourceSample, vicDevs []MetricDeviation, vicSampleIDs []string,
 	w MeasurementWindow,
 	now time.Time,
+	forceFlush bool,
 	runInv bool, invReason string,
 ) CorrelationRecord {
 	expectedPre := maxInt(e.cfg.MinBaselineSamples, int(e.cfg.PreEventWindow.Seconds()*0.5))
-	expectedObs := maxInt(2, int(e.cfg.ObservationWindow.Seconds()*0.5))
+	expectedObs := maxInt(e.cfg.MinObservationSamples, int(e.cfg.ObservationWindow.Seconds()*0.5))
 	completeness := math.Min(1.0, float64(w.EffectivePreSamples+w.EffectiveObsSamples)/float64(expectedPre+expectedObs))
 	w.CompletenessRatio = math.Round(completeness*1000) / 1000
+
+	// G3-002: Explicit window maturity state
+	winState := WindowFinalized
+	if forceFlush && now.Before(w.RecoveryEnd) {
+		if now.Before(w.ObservationEnd) {
+			winState = WindowIncompleteShutdown
+		} else {
+			winState = WindowObservationComplete
+		}
+	}
 
 	allDevs := append(append([]MetricDeviation(nil), srcDevs...), vicDevs...)
 	sharedNode := srcRef.NodeName != "" && srcRef.NodeName == vicRef.NodeName
@@ -541,6 +565,9 @@ func (e *Engine) assessPair(
 		SharedNode:        sharedNode,
 		SharedHostKernel:  e.cfg.SharedHostKernel,
 		SharedBlockDevice: e.cfg.SharedBlockDevice,
+		WindowState:       winState,
+		RecoveryStatus:    RecoveryUnknown,
+		SourceHypothesis:  "insufficient_evidence",
 		TriggerKind:       tr.Kind,
 		TriggerEventSeq:   tr.EventSeq,
 		TriggerAlertID:    tr.AlertID,
@@ -549,8 +576,10 @@ func (e *Engine) assessPair(
 		TriggerTimestamp:  tr.Timestamp,
 		Window:            w,
 		Deviations:        allDevs,
+		SourceSampleIDs:   srcSampleIDs,
+		AffectedSampleIDs: vicSampleIDs,
 		Mode:              "audit",
-		ScoreFormulaNote:  "HeuristicImpactIndex = clip((0.35*S_src + 0.35*S_vic + 0.20*T_align + 0.10*P_prox) * Completeness); heuristic score only, NOT a calibrated probability.",
+		ScoreFormulaNote:  "HeuristicImpactIndex = clip((0.35*S_src_demand + 0.35*S_vic_deprivation + 0.20*T_align + 0.10*P_prox) * Completeness); heuristic score only, NOT a calibrated probability.",
 		ScoreBreakdown:    map[string]float64{},
 		Limitations: []string{
 			"Observational temporal/resource correlation in audit-only mode; temporal alignment does not establish causal proof.",
@@ -566,18 +595,19 @@ func (e *Engine) assessPair(
 		rec.AlternativeExplanations = []string{"Run preflight invariant violation invalidated persistence or completeness guarantees."}
 		return rec
 	}
-	if !isEvaluatedTenant(srcRef.Tenant) || !isEvaluatedTenant(vicRef.Tenant) {
+	if !isTrustedTenantProvenance(srcRef) || !isTrustedTenantProvenance(vicRef) {
 		rec.Classification = ClassInsufficientEvidence
 		rec.Confidence = ConfidenceLow
-		rec.EvidenceSummary = fmt.Sprintf("Unverified or unmapped tenant provenance (source=%q, affected=%q).", srcRef.Tenant, vicRef.Tenant)
-		rec.AlternativeExplanations = []string{"Missing trusted administrator-controlled tenant mapping."}
+		rec.EvidenceSummary = fmt.Sprintf("Unverified or untrusted tenant provenance (source=%q/%q, affected=%q/%q).",
+			srcRef.Tenant, srcRef.TenantSource, vicRef.Tenant, vicRef.TenantSource)
+		rec.AlternativeExplanations = []string{"Missing administrator-controlled tenant mapping or low-confidence provenance."}
 		return rec
 	}
 
 	// Count valid rate metrics on both sides
 	srcValid := countValidRateDomains(srcDevs)
 	vicValid := countValidRateDomains(vicDevs)
-	if w.EffectivePreSamples < e.cfg.MinBaselineSamples || w.EffectiveObsSamples == 0 || srcValid == 0 || vicValid == 0 {
+	if w.EffectivePreSamples < e.cfg.MinBaselineSamples || w.EffectiveObsSamples < e.cfg.MinObservationSamples || srcValid == 0 || vicValid == 0 {
 		rec.Classification = ClassInsufficientEvidence
 		rec.Confidence = ConfidenceLow
 		rec.EvidenceSummary = fmt.Sprintf("Insufficient eligible baseline/observation samples (pre=%d obs=%d, src_valid_domains=%d, vic_valid_domains=%d).",
@@ -586,32 +616,46 @@ func (e *Engine) assessPair(
 		return rec
 	}
 
-	// Check magnitude of source surge and affected degradation
-	t0 := tr.Timestamp
-	sSrc, srcSurged, srcAxes := summarizeSurge(srcDevs, e.cfg, true)
-	sVic, vicDegraded, vicAxes := summarizeSurge(vicDevs, e.cfg, false)
-	rec.SharedAxes = intersectAxes(srcAxes, vicAxes)
+	// G3-001: Independently classify Demand Expansion vs Resource Deprivation/Pressure
+	srcDemandScore, srcDemandExpanded, srcDemandAxes := summarizeDemandExpansion(srcDevs, e.cfg)
+	_, srcDeprived, _ := summarizeDeprivation(srcDevs, e.cfg)
 
-	// Determine whether affected workload ALREADY degraded before t0 ONLY when affected actually shifted/degraded
+	vicDemandScore, vicDemandExpanded, _ := summarizeDemandExpansion(vicDevs, e.cfg)
+	vicDeprScore, vicDeprived, vicDeprAxes := summarizeDeprivation(vicDevs, e.cfg)
+	_ = vicDemandScore
+
+	rec.SharedAxes = intersectAxes(srcDemandAxes, vicDeprAxes)
+
+	// Determine whether affected workload ALREADY degraded before t0 ONLY when affected actually degraded
+	t0 := tr.Timestamp
 	srcOnset := findFirstAnomalyTime(srcSamples, srcRef, t0.Add(-1500*time.Millisecond), w.ObservationEnd, srcDevs, e.cfg)
 	vicOnset := findFirstAnomalyTime(vicSamples, vicRef, w.PreEventStart, w.ObservationEnd, vicDevs, e.cfg)
 
-	vicStartedBeforeSource := vicDegraded && !vicOnset.IsZero() && vicOnset.Before(t0.Add(-1*time.Second))
-	if !vicStartedBeforeSource && vicDegraded && (srcOnset.IsZero() || !vicOnset.Before(srcOnset)) {
+	vicStartedBeforeSource := vicDeprived && !vicOnset.IsZero() && vicOnset.Before(t0.Add(-1*time.Second))
+	if !vicStartedBeforeSource && vicDeprived && (srcOnset.IsZero() || !vicOnset.Before(srcOnset)) {
 		rec.SourcePrecedesAffected = true
 	}
 
-	// Check recovery in post-event window
-	rec.RecoveryObserved = checkRecovery(vicDevs)
+	// G3-002: Only evaluate recovery when window is finalized AND minimum recovery samples exist
+	if winState != WindowFinalized || w.EffectiveRecSamples < e.cfg.MinRecoverySamples {
+		rec.RecoveryStatus = RecoveryIncomplete
+		rec.RecoveryObserved = false
+	} else if checkRecovery(vicDevs) {
+		rec.RecoveryStatus = RecoveryObserved
+		rec.RecoveryObserved = true
+	} else {
+		rec.RecoveryStatus = RecoveryNotObserved
+		rec.RecoveryObserved = false
+	}
 
 	tAlign := 0.0
-	if vicDegraded && rec.SourcePrecedesAffected {
-		if rec.RecoveryObserved {
+	if vicDeprived && rec.SourcePrecedesAffected {
+		if rec.RecoveryStatus == RecoveryObserved {
 			tAlign = 1.0
 		} else {
 			tAlign = 0.75
 		}
-	} else if vicDegraded && !vicStartedBeforeSource {
+	} else if vicDeprived && !vicStartedBeforeSource {
 		tAlign = 0.5
 	}
 
@@ -620,7 +664,7 @@ func (e *Engine) assessPair(
 		pProx = 1.0
 	}
 
-	rawScore := (0.35*sSrc + 0.35*sVic + 0.20*tAlign + 0.10*pProx) * completeness
+	rawScore := (0.35*srcDemandScore + 0.35*vicDeprScore + 0.20*tAlign + 0.10*pProx) * completeness
 	if rawScore > 1.0 {
 		rawScore = 1.0
 	} else if rawScore < 0.0 {
@@ -628,57 +672,80 @@ func (e *Engine) assessPair(
 	}
 	rec.HeuristicImpactIndex = math.Round(rawScore*1000) / 1000
 	rec.ScoreBreakdown = map[string]float64{
-		"s_source":     math.Round(sSrc*1000) / 1000,
-		"s_affected":   math.Round(sVic*1000) / 1000,
-		"t_alignment":  tAlign,
-		"p_proximity":  pProx,
-		"completeness": math.Round(completeness*1000) / 1000,
+		"s_source_demand":   math.Round(srcDemandScore*1000) / 1000,
+		"s_affected_depriv": math.Round(vicDeprScore*1000) / 1000,
+		"t_alignment":       tAlign,
+		"p_proximity":       pProx,
+		"completeness":      math.Round(completeness*1000) / 1000,
 	}
 
-	// Classification logic (conservative)
+	// G3-001: Source hypothesis classification
+	switch {
+	case !srcDemandExpanded && srcDeprived:
+		rec.SourceHypothesis = "pressure_only_victim"
+	case !srcDemandExpanded:
+		rec.SourceHypothesis = "no_demand_expansion"
+	case srcDemandExpanded && vicDemandExpanded:
+		rec.SourceHypothesis = "ambiguous_bidirectional"
+	default:
+		rec.SourceHypothesis = "demand_expander"
+	}
+
+	// Same-tenant handling
 	if srcRef.Tenant == vicRef.Tenant {
-		if srcSurged || tr.Kind == "security_alert" {
+		if srcDemandExpanded || tr.Kind == "security_alert" {
 			rec.Classification = ClassSameTenantActivity
-			rec.Confidence = qualitativeConfidence(completeness, sSrc >= 0.5)
-			rec.EvidenceSummary = fmt.Sprintf("Same-tenant activity within %s (%s -> %s, source_surge=%.2f, sibling_shift=%.2f).",
-				srcRef.Tenant, srcRef.PodName, vicRef.PodName, sSrc, sVic)
+			rec.Confidence = qualitativeConfidence(completeness, srcDemandScore >= 0.5 && winState == WindowFinalized)
+			rec.EvidenceSummary = fmt.Sprintf("Same-tenant activity within %s (%s -> %s, source_demand=%.2f, sibling_deprivation=%.2f).",
+				srcRef.Tenant, srcRef.PodName, vicRef.PodName, srcDemandScore, vicDeprScore)
 			rec.AlternativeExplanations = []string{"Intra-tenant workload concurrency; excluded from cross-tenant impact."}
 		} else {
 			rec.Classification = ClassUnrelatedOrIndependent
 			rec.Confidence = ConfidenceLow
-			rec.EvidenceSummary = fmt.Sprintf("Same-tenant observation without resource anomaly in %s.", srcRef.Tenant)
+			rec.EvidenceSummary = fmt.Sprintf("Same-tenant observation without resource demand expansion in %s.", srcRef.Tenant)
 			rec.AlternativeExplanations = []string{"Normal baseline fluctuation."}
 		}
 		return rec
 	}
 
-	// Cross-tenant cases:
-	if vicStartedBeforeSource || !srcSurged || !vicDegraded {
+	// G3-001: Pressure/throttling/CPU-drop alone on source CANNOT establish contention responsibility
+	if !srcDemandExpanded {
 		rec.Classification = ClassUnrelatedOrIndependent
-		rec.Confidence = qualitativeConfidence(completeness, true)
-		switch {
-		case vicStartedBeforeSource:
-			rec.EvidenceSummary = fmt.Sprintf("Affected workload (%s) deviated at %s BEFORE source trigger %s.",
+		rec.Confidence = qualitativeConfidence(completeness, winState == WindowFinalized)
+		if srcDeprived {
+			rec.EvidenceSummary = fmt.Sprintf("Source candidate (%s) exhibited resource pressure/deprivation WITHOUT demand expansion (hypothesis=%s); cannot attribute contention responsibility.",
+				srcRef.PodName, rec.SourceHypothesis)
+			rec.AlternativeExplanations = []string{"Candidate is itself experiencing CPU pressure/throttling rather than generating harmful resource demand."}
+		} else {
+			rec.EvidenceSummary = fmt.Sprintf("Source trigger (%s, %s) produced no significant resource demand expansion (s_src_demand=%.2f).",
+				srcRef.PodName, tr.Kind, srcDemandScore)
+			rec.AlternativeExplanations = []string{"Benign or low-resource execution event unrelated to neighbor metrics."}
+		}
+		return rec
+	}
+
+	if vicStartedBeforeSource || !vicDeprived {
+		rec.Classification = ClassUnrelatedOrIndependent
+		rec.Confidence = qualitativeConfidence(completeness, winState == WindowFinalized)
+		if vicStartedBeforeSource {
+			rec.EvidenceSummary = fmt.Sprintf("Affected workload (%s) degraded at %s BEFORE source trigger %s.",
 				vicRef.PodName, vicOnset.Format(time.RFC3339), t0.Format(time.RFC3339))
 			rec.AlternativeExplanations = []string{"Pre-existing workload fluctuation on affected tenant independent of source trigger."}
-		case !srcSurged:
-			rec.EvidenceSummary = fmt.Sprintf("Source trigger (%s, %s) produced no significant resource surge (s_src=%.2f).",
-				srcRef.PodName, tr.Kind, sSrc)
-			rec.AlternativeExplanations = []string{"Benign or low-resource execution event unrelated to neighbor metrics."}
-		default:
-			rec.EvidenceSummary = fmt.Sprintf("Source (%s) surged (s_src=%.2f) while neighbor (%s) stayed within baseline (s_vic=%.2f).",
-				srcRef.PodName, sSrc, vicRef.PodName, sVic)
+		} else {
+			rec.EvidenceSummary = fmt.Sprintf("Source (%s) expanded demand (s_src_demand=%.2f) while neighbor (%s) showed no measurable deprivation (s_vic_depriv=%.2f).",
+				srcRef.PodName, srcDemandScore, vicRef.PodName, vicDeprScore)
 			rec.AlternativeExplanations = []string{"Effective cgroup quota isolation prevented measurable degradation on neighbor."}
 		}
 		return rec
 	}
 
-	// Cross-tenant & source surged & victim degraded after source:
+	// Cross-tenant & source expanded demand & neighbor experienced deprivation:
 	if sharedNode && rec.HeuristicImpactIndex >= e.cfg.ScoreThreshold && completeness >= 0.6 {
 		rec.Classification = ClassPotentialResourceContention
-		rec.Confidence = qualitativeConfidence(completeness, len(rec.SharedAxes) > 0 && rec.SourcePrecedesAffected)
-		rec.EvidenceSummary = fmt.Sprintf("Potential same-node contention (%s -> %s, node=%s, axes=%v, index=%.3f).",
-			srcRef.Tenant, vicRef.Tenant, srcRef.NodeName, rec.SharedAxes, rec.HeuristicImpactIndex)
+		rec.Confidence = qualitativeConfidence(completeness, len(rec.SharedAxes) > 0 && rec.SourcePrecedesAffected && winState == WindowFinalized)
+		rec.TargetAttributionEligible = (rec.SourceHypothesis == "demand_expander" && winState == WindowFinalized && rec.SourcePrecedesAffected)
+		rec.EvidenceSummary = fmt.Sprintf("Potential same-node contention (%s -> %s, node=%s, axes=%v, index=%.3f, window=%s).",
+			srcRef.Tenant, vicRef.Tenant, srcRef.NodeName, rec.SharedAxes, rec.HeuristicImpactIndex, winState)
 		rec.AlternativeExplanations = []string{
 			"Coincidental traffic burst or cron activity inside affected workload.",
 			"Shared host WSL2 background I/O or host CPU scheduling unrelated to tenant container.",
@@ -775,6 +842,20 @@ func isEvaluatedTenant(t string) bool {
 	return true
 }
 
+// isTrustedTenantProvenance enforces administrator-controlled tenant provenance (G3-004).
+func isTrustedTenantProvenance(ref WorkloadRef) bool {
+	if !isEvaluatedTenant(ref.Tenant) {
+		return false
+	}
+	if ref.TenantSource == "" || strings.EqualFold(ref.TenantSource, "untrusted") || strings.EqualFold(ref.TenantSource, "pod_label_untrusted") {
+		return false
+	}
+	if strings.EqualFold(ref.AttributionConfidence, "low") {
+		return false
+	}
+	return true
+}
+
 func shortCID(id string) string {
 	if len(id) <= 8 {
 		return id
@@ -819,7 +900,9 @@ func countValidRateDomains(devs []MetricDeviation) int {
 	return cnt
 }
 
-func summarizeSurge(devs []MetricDeviation, cfg Config, isSource bool) (score float64, exceeded bool, axes []string) {
+// summarizeDemandExpansion measures ONLY active resource consumption/demand growth (G3-001).
+// CPU pressure, throttling, or reduced CPU cores NEVER count as demand expansion.
+func summarizeDemandExpansion(devs []MetricDeviation, cfg Config) (score float64, expanded bool, axes []string) {
 	var maxNorm float64
 	for _, d := range devs {
 		if !d.Valid {
@@ -827,61 +910,69 @@ func summarizeSurge(devs []MetricDeviation, cfg Config, isSource bool) (score fl
 		}
 		switch d.MetricName {
 		case "cpu_cores":
-			if isSource && (d.ZScore >= cfg.ZScoreThreshold || d.AbsoluteDelta >= 0.05) && d.ObservedMean >= 0.05 {
-				exceeded = true
+			if (d.ZScore >= cfg.ZScoreThreshold || d.AbsoluteDelta >= 0.05) && d.ObservedMean >= 0.05 && d.AbsoluteDelta > 0 {
+				expanded = true
 				axes = append(axes, "cpu")
+				maxNorm = math.Max(maxNorm, math.Min(1.0, math.Max(0, d.ZScore)/6.0))
 			}
-			if !isSource && (d.ZScore >= cfg.ZScoreThreshold && d.AbsoluteDelta >= 0.02) {
-				exceeded = true
-				axes = append(axes, "cpu")
-			}
-			maxNorm = math.Max(maxNorm, math.Min(1.0, math.Max(0, d.ZScore)/6.0))
-
-		case "cpu_throttled":
-			if d.AbsoluteDelta >= 1.0 && (d.ObservedMean >= d.BaselineMean+1.0 || d.ZScore >= cfg.ZScoreThreshold) {
-				exceeded = true
-				axes = append(axes, "cpu", "cpu_throttle")
-				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/10.0))
-			}
-
 		case "io_write_bps":
-			if d.ObservedMean >= 512*1024 && (d.RatioToBaseline >= cfg.IORatioThreshold || d.ZScore >= cfg.ZScoreThreshold) {
-				exceeded = true
+			if d.ObservedMean >= 512*1024 && (d.RatioToBaseline >= cfg.IORatioThreshold || d.ZScore >= cfg.ZScoreThreshold) && d.AbsoluteDelta > 0 {
+				expanded = true
 				axes = append(axes, "io", "io_write")
 				maxNorm = math.Max(maxNorm, math.Min(1.0, d.RatioToBaseline/10.0))
 			}
-
-		case "cpu_psi_some":
-			if d.AbsoluteDelta >= cfg.PSIThresholdPct || (!isSource && d.ObservedMean >= 2.0 && d.AbsoluteDelta >= 1.5) {
-				exceeded = true
-				axes = append(axes, "cpu", "cpu_psi")
-				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/25.0))
-			}
-
-		case "io_psi_some":
-			// WSL2 virtual block PSI on small synchronous bursts can be small (~0.25%..5%) yet measurable
-			if (!isSource && d.AbsoluteDelta >= 0.15) || (isSource && d.AbsoluteDelta >= 0.15) {
-				exceeded = true
-				axes = append(axes, "io", "io_psi")
-				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/5.0))
-			}
-
 		case "memory_current":
 			if d.AbsoluteDelta >= 8*1024*1024 && d.ZScore >= cfg.ZScoreThreshold {
-				exceeded = true
+				expanded = true
 				axes = append(axes, "memory")
 				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/(64*1024*1024)))
 			}
+		}
+	}
+	return maxNorm, expanded, sortStrings(axes)
+}
 
+// summarizeDeprivation measures starvation, throttling, and PSI pressure degradation (G3-001).
+func summarizeDeprivation(devs []MetricDeviation, cfg Config) (score float64, deprived bool, axes []string) {
+	var maxNorm float64
+	for _, d := range devs {
+		if !d.Valid {
+			continue
+		}
+		switch d.MetricName {
+		case "cpu_cores":
+			if d.ZScore <= -cfg.ZScoreThreshold && d.AbsoluteDelta <= -0.015 {
+				deprived = true
+				axes = append(axes, "cpu")
+				maxNorm = math.Max(maxNorm, math.Min(1.0, math.Abs(d.ZScore)/6.0))
+			}
+		case "cpu_throttled":
+			if d.AbsoluteDelta >= 1.0 && (d.ObservedMean >= d.BaselineMean+1.0 || d.ZScore >= cfg.ZScoreThreshold) {
+				deprived = true
+				axes = append(axes, "cpu", "cpu_throttle")
+				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/10.0))
+			}
+		case "cpu_psi_some":
+			if d.AbsoluteDelta >= cfg.PSIThresholdPct || (d.ObservedMean >= 2.0 && d.AbsoluteDelta >= 1.5) {
+				deprived = true
+				axes = append(axes, "cpu", "cpu_psi")
+				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/25.0))
+			}
+		case "io_psi_some":
+			if d.AbsoluteDelta >= 0.15 {
+				deprived = true
+				axes = append(axes, "io", "io_psi")
+				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/5.0))
+			}
 		case "memory_psi_some":
 			if d.AbsoluteDelta >= cfg.PSIThresholdPct {
-				exceeded = true
+				deprived = true
 				axes = append(axes, "memory", "memory_psi")
 				maxNorm = math.Max(maxNorm, math.Min(1.0, d.AbsoluteDelta/25.0))
 			}
 		}
 	}
-	return maxNorm, exceeded, sortStrings(axes)
+	return maxNorm, deprived, sortStrings(axes)
 }
 
 func intersectAxes(a, b []string) []string {

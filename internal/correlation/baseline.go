@@ -73,6 +73,7 @@ type windowStats struct {
 	ExclusionReasons []string
 	OnsetTime        time.Time // first sample strictly exceeding threshold (filled externally if needed)
 	Values           []timedValue
+	SampleIDs        []string
 }
 
 type timedValue struct {
@@ -87,6 +88,8 @@ func computeWindowStats(
 	samples []resource.ResourceSample,
 	domain resource.MetricDomain,
 	winStart, winEnd time.Time,
+	refNow time.Time,
+	maxAge time.Duration,
 	expectedGen int,
 	expectedCID string,
 	requireInterval bool,
@@ -137,7 +140,8 @@ func computeWindowStats(
 		}
 
 		elig := resource.ValidateEligibility(s, domain, resource.EligibilityPolicy{
-			MaxAge:               0, // window bounds already select chronological horizon
+			Now:                  refNow,
+			MaxAge:               maxAge,
 			RequireValidInterval: requireInterval,
 			ExpectedGeneration:   expectedGen,
 			ExpectedContainerID:  expectedCID,
@@ -153,6 +157,9 @@ func computeWindowStats(
 
 		v := extract(s)
 		st.Eligible++
+		if s.SampleID != "" {
+			st.SampleIDs = append(st.SampleIDs, s.SampleID)
+		}
 		vals = append(vals, v)
 		st.Values = append(st.Values, timedValue{ts: s.Timestamp, dt: dt, val: v})
 		weightedSum += v * overlap
@@ -197,6 +204,8 @@ func buildDeviation(
 	metricName, unit string,
 	minBaseline int,
 	floorStdDev float64,
+	refNow time.Time,
+	maxAge time.Duration,
 	expectedGen int,
 	expectedCID string,
 	requireInterval, isGauge bool,
@@ -210,8 +219,8 @@ func buildDeviation(
 		Unit:       unit,
 	}
 
-	pre := computeWindowStats(samples, domain, w.PreEventStart, w.PreEventEnd, expectedGen, expectedCID, requireInterval, isGauge, extract)
-	obs := computeWindowStats(samples, domain, w.ObservationStart, w.ObservationEnd, expectedGen, expectedCID, requireInterval, isGauge, extract)
+	pre := computeWindowStats(samples, domain, w.PreEventStart, w.PreEventEnd, refNow, maxAge, expectedGen, expectedCID, requireInterval, isGauge, extract)
+	obs := computeWindowStats(samples, domain, w.ObservationStart, w.ObservationEnd, refNow, maxAge, expectedGen, expectedCID, requireInterval, isGauge, extract)
 
 	dev.EligibleSamples = pre.Eligible + obs.Eligible
 	dev.ExcludedSamples = pre.Excluded + obs.Excluded
@@ -250,7 +259,7 @@ func buildDeviation(
 	}
 
 	if w.RecoveryEnd.After(w.RecoveryStart) {
-		rec := computeWindowStats(samples, domain, w.RecoveryStart, w.RecoveryEnd, expectedGen, expectedCID, requireInterval, isGauge, extract)
+		rec := computeWindowStats(samples, domain, w.RecoveryStart, w.RecoveryEnd, refNow, maxAge, expectedGen, expectedCID, requireInterval, isGauge, extract)
 		if rec.Eligible > 0 {
 			rm := rec.TimeWeightedMean
 			dev.PostRecoveryMean = &rm

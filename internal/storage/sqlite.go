@@ -645,8 +645,8 @@ func (s *SQLiteStorage) UpsertRunManifest(runID, status, reason string) error {
 		`INSERT INTO run_manifests (run_id, status, invalidation_reason, updated_at)
 		 VALUES (?, ?, ?, ?)
 		 ON CONFLICT(run_id) DO UPDATE SET
-		   status = excluded.status,
-		   invalidation_reason = excluded.invalidation_reason,
+		   status = CASE WHEN run_manifests.status LIKE 'invalid%' THEN run_manifests.status ELSE excluded.status END,
+		   invalidation_reason = CASE WHEN run_manifests.status LIKE 'invalid%' THEN run_manifests.invalidation_reason ELSE excluded.invalidation_reason END,
 		   updated_at = excluded.updated_at;`,
 		runID, status, reason, time.Now().UTC().Format(time.RFC3339Nano),
 	)
