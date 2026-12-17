@@ -1,0 +1,13 @@
+=== CONTAINERGUARD GATE G5 COMPREHENSIVE EVALUATION ===
+RUN G2_closure: events=248, resource_samples=327, correlations=0, containment_actions=0
+RUN G3_closure: events=1770, resource_samples=552, correlations=16, containment_actions=0
+RUN G4_e2e_dryrun: events=277, resource_samples=338, correlations=3, containment_actions=1
+TOTAL_RECORDS_EVALUATED: events=2295, resource_samples=1217, correlations=19, containment_actions=1
+CORRELATION_METRICS (finalized_n=13): TP=2 FP=0 TN=11 FN=0 | Precision=1.0000 Recall=1.0000 F1=1.0000 FPR=0.0000
+CORRELATION_LATENCY_USEC (n=19): min=38 avg=62.47 stddev=16.83 max=100
+APP_LATENCY W1_victim idle: n=44 mean=31.14ms stddev=3.21ms max=40ms
+APP_LATENCY W1_victim burst: n=25 mean=83.60ms stddev=27.06ms max=110ms
+APP_LATENCY W1_victim recovery: n=65 mean=31.08ms stddev=4.00ms max=40ms
+APP_LATENCY W2_remote idle: n=44 mean=30.00ms stddev=3.05ms max=40ms
+APP_LATENCY W2_remote burst: n=32 mean=32.19ms stddev=4.20ms max=40ms
+APP_LATENCY W2_remote recovery: n=65 mean=30.46ms stddev=3.72ms max=40ms

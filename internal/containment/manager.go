@@ -135,8 +135,17 @@ func (m *Manager) evaluateLocked(rec *correlation.CorrelationRecord, cgroupPath 
 	if m.policy.RunID != "" && rec.RunID != "" && rec.RunID != m.policy.RunID {
 		reasons = append(reasons, fmt.Sprintf("run_id mismatch (corr=%q != policy=%q)", rec.RunID, m.policy.RunID))
 	}
-	if m.policy.MaxCorrelationAge > 0 && !rec.Timestamp.IsZero() && m.nowFn().Sub(rec.Timestamp) > m.policy.MaxCorrelationAge {
-		reasons = append(reasons, fmt.Sprintf("stale correlation (age=%s > max=%s)", m.nowFn().Sub(rec.Timestamp).Round(time.Millisecond), m.policy.MaxCorrelationAge))
+	if m.policy.MaxCorrelationAge > 0 {
+		if rec.Timestamp.IsZero() {
+			reasons = append(reasons, "missing correlation timestamp")
+		} else if rec.Timestamp.After(m.nowFn().Add(5 * time.Second)) {
+			reasons = append(reasons, fmt.Sprintf("future-dated correlation timestamp %s", rec.Timestamp.Format(time.RFC3339)))
+		} else if m.nowFn().Sub(rec.Timestamp) > m.policy.MaxCorrelationAge {
+			reasons = append(reasons, fmt.Sprintf("stale correlation (age=%s > max=%s)", m.nowFn().Sub(rec.Timestamp).Round(time.Millisecond), m.policy.MaxCorrelationAge))
+		}
+	}
+	if rec.RunID == "" {
+		reasons = append(reasons, "missing correlation run_id")
 	}
 	if rec.WindowState != correlation.WindowFinalized {
 		reasons = append(reasons, fmt.Sprintf("incomplete correlation window_state=%s (must be finalized)", rec.WindowState))
@@ -188,6 +197,9 @@ func (m *Manager) evaluateLocked(rec *correlation.CorrelationRecord, cgroupPath 
 		if m.idProvider == nil {
 			reasons = append(reasons, "mandatory runtime identity provider is nil")
 		}
+		if m.sink == nil {
+			reasons = append(reasons, "mandatory audit persistence sink is nil")
+		}
 		if !m.matchesApprovedBinding(rec.Source, cgroupPath, cgroupID) {
 			reasons = append(reasons, "workload does not match immutable approved_workloads binding")
 		}
@@ -237,6 +249,7 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 	now := m.nowFn().UTC()
 	out := ContainmentRecord{
 		ActionID:         fmt.Sprintf("%s-act-%06d", m.policy.RunID, seq),
+		LifecycleID:      fmt.Sprintf("%s-lc-%06d", m.policy.RunID, seq),
 		RunID:            m.policy.RunID,
 		Sequence:         seq,
 		Timestamp:        now,
@@ -295,13 +308,17 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 			return out
 		}
 		out.OriginalSnapshot = snap
-		// G4-005: Never relax an existing stricter CPU quota
-		if origQ, ok := parseCPUMaxQuota(snap.CPUMaxRaw); ok && origQ <= m.policy.CPUThrottleQuotaUSec {
-			releaseReservation()
-			out.Status = StatusRejected
-			out.RejectionReasons = []string{fmt.Sprintf("existing cpu.max quota (%d) is already <= proposed (%d); refusing to relax restriction", origQ, m.policy.CPUThrottleQuotaUSec)}
-			_ = m.persist(out)
-			return out
+		// G4-005: Compare CPU quota-to-period ratios; never relax an existing stricter CPU restriction
+		if origQ, origP, ok := parseCPUMaxRatio(snap.CPUMaxRaw); ok {
+			origRatio := float64(origQ) / float64(origP)
+			propRatio := float64(m.policy.CPUThrottleQuotaUSec) / float64(m.policy.CPUThrottlePeriodUSec)
+			if origRatio <= propRatio {
+				releaseReservation()
+				out.Status = StatusRejected
+				out.RejectionReasons = []string{fmt.Sprintf("existing cpu.max ratio (%.4f) is already <= proposed (%.4f); refusing to relax restriction", origRatio, propRatio)}
+				_ = m.persist(out)
+				return out
+			}
 		}
 	}
 
@@ -314,6 +331,7 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 
 	// G4-006: Persist durable intent BEFORE mutating cgroup; abort if audit persistence fails
 	intentRec := out
+	intentRec.ActionID = out.LifecycleID + "-intent"
 	intentRec.Status = StatusIntentPending
 	if err := m.persist(intentRec); err != nil {
 		releaseReservation()
@@ -327,6 +345,11 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 
 	if err := m.actuator.ApplyCPUMax(plan.TargetCgroupPath, plan.TargetCgroupID, plan.ProposedCPUMax); err != nil {
 		releaseReservation()
+		m.mu.Lock()
+		m.seq++
+		out.Sequence = m.seq
+		m.mu.Unlock()
+		out.ActionID = out.LifecycleID + "-apply-failed"
 		out.Status = StatusApplyFailed
 		out.Error = err.Error()
 		_ = m.persist(out)
@@ -334,6 +357,11 @@ func (m *Manager) Execute(rec *correlation.CorrelationRecord, cgroupPath string,
 	}
 
 	exp := now.Add(plan.Duration)
+	m.mu.Lock()
+	m.seq++
+	out.Sequence = m.seq
+	m.mu.Unlock()
+	out.ActionID = out.LifecycleID + "-active"
 	out.Status = StatusActive
 	out.AppliedAt = &now
 	out.ExpiresAt = &exp
@@ -425,9 +453,19 @@ func (m *Manager) rollbackRecord(r *ContainmentRecord, reason string) Containmen
 			_ = m.persist(rb)
 			return rb
 		}
-		if snap, err := m.actuator.Snapshot(r.TargetCgroupPath, r.TargetCgroupID); err == nil {
-			rb.RestoredSnapshot = snap
+		// Part A.7: Require successful restoration readback before reporting rollback success
+		readback, rbErr := m.actuator.ReadCPUMax(r.TargetCgroupPath, r.TargetCgroupID)
+		if rbErr != nil || readback != r.OriginalSnapshot.CPUMaxRaw {
+			rb.Status = StatusRollbackFailed
+			rb.Error = fmt.Sprintf("restoration readback mismatch: got=%q expected=%q err=%v", readback, r.OriginalSnapshot.CPUMaxRaw, rbErr)
+			m.mu.Lock()
+			cp := rb
+			m.active[r.TargetContainerID] = &cp
+			m.mu.Unlock()
+			_ = m.persist(rb)
+			return rb
 		}
+		rb.RestoredSnapshot = CgroupSnapshot{CgroupPath: r.TargetCgroupPath, CgroupID: r.TargetCgroupID, CPUMaxRaw: readback}
 	}
 
 	m.mu.Lock()
@@ -473,25 +511,11 @@ func (m *Manager) isWorkloadAllowlisted(podName, containerName string) bool {
 
 func (m *Manager) matchesApprovedBinding(ref correlation.WorkloadRef, cgPath string, cgID uint64) bool {
 	for _, b := range m.policy.ApprovedWorkloads {
-		if b.ContainerID == "" || b.ContainerID != ref.ContainerID {
-			continue
+		if b.ContainerID == "" || b.PodUID == "" || b.Namespace == "" || b.NodeName == "" || b.Tenant == "" || b.CgroupPath == "" || b.CgroupID == 0 {
+			continue // require all mandatory immutable binding fields
 		}
-		if b.Tenant != "" && b.Tenant != ref.Tenant {
-			continue
-		}
-		if b.PodUID != "" && b.PodUID != ref.PodUID {
-			continue
-		}
-		if b.Namespace != "" && b.Namespace != ref.Namespace {
-			continue
-		}
-		if b.NodeName != "" && b.NodeName != ref.NodeName {
-			continue
-		}
-		if b.CgroupPath != "" && b.CgroupPath != cgPath {
-			continue
-		}
-		if b.CgroupID != 0 && b.CgroupID != cgID {
+		if b.ContainerID != ref.ContainerID || b.PodUID != ref.PodUID || b.Namespace != ref.Namespace ||
+			b.NodeName != ref.NodeName || b.Tenant != ref.Tenant || b.CgroupPath != cgPath || b.CgroupID != cgID {
 			continue
 		}
 		return true
@@ -499,14 +523,15 @@ func (m *Manager) matchesApprovedBinding(ref correlation.WorkloadRef, cgPath str
 	return false
 }
 
-func parseCPUMaxQuota(raw string) (int64, bool) {
+func parseCPUMaxRatio(raw string) (int64, uint64, bool) {
 	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) < 1 || fields[0] == "max" {
-		return 0, false
+	if len(fields) < 2 || fields[0] == "max" {
+		return 0, 0, false
 	}
-	q, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || q <= 0 {
-		return 0, false
+	q, err1 := strconv.ParseInt(fields[0], 10, 64)
+	p, err2 := strconv.ParseUint(fields[1], 10, 64)
+	if err1 != nil || err2 != nil || q <= 0 || p == 0 {
+		return 0, 0, false
 	}
-	return q, true
+	return q, p, true
 }

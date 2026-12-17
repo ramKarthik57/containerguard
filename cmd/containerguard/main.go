@@ -414,6 +414,7 @@ func main() {
 
 	// 9a. Initialize Isolated Gate G3 Read-Only Correlation Engine (registered BEFORE sampler so sampler drains first on shutdown)
 	var corrEngine *correlation.Engine
+	var g4Mgr *containment.Manager
 	var stopCorrelationEngine func()
 	if resActive && activePolicy.Correlation.Enabled {
 		cCfg := activePolicy.Correlation
@@ -435,6 +436,9 @@ func main() {
 				_ = sqlCorrStore.UpsertRunManifest(id, status, reason)
 				if corrEngine != nil {
 					corrEngine.MarkRunInvalidated(reason)
+				}
+				if g4Mgr != nil {
+					g4Mgr.MarkRunInvalidated(reason)
 				}
 			})
 		}
@@ -471,7 +475,7 @@ func main() {
 				}
 			}
 		}
-		g4Mgr := containment.NewManager(containment.Policy{
+		g4Mgr = containment.NewManager(containment.Policy{
 			Mode:                  g4Mode,
 			Enabled:               g4Mode == containment.ModeDryRun,
 			RunID:                 activePolicy.Resource.RunID,
@@ -565,6 +569,9 @@ func main() {
 				_ = sqlManifestStore.UpsertRunManifest(id, status, reason)
 				if corrEngine != nil {
 					corrEngine.MarkRunInvalidated(reason)
+				}
+				if g4Mgr != nil {
+					g4Mgr.MarkRunInvalidated(reason)
 				}
 			})
 		}

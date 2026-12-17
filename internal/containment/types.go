@@ -114,6 +114,7 @@ type ActionPlan struct {
 // ContainmentRecord is the structured, immutable audit trail for every containment evaluation, action, and rollback.
 type ContainmentRecord struct {
 	ActionID          string         `json:"action_id"`
+	LifecycleID       string         `json:"lifecycle_id"`
 	RunID             string         `json:"run_id"`
 	Sequence          uint64         `json:"sequence"`
 	Timestamp         time.Time      `json:"timestamp"`
