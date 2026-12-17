@@ -1,9 +1,12 @@
 package containment_test
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"cg-smoke-test/internal/containment"
 	"cg-smoke-test/internal/correlation"
@@ -108,5 +111,40 @@ func TestContainmentSQLiteLifecycleWithoutPKCollisions(t *testing.T) {
 	rbRetry := mgr.ExpireAndRollback()
 	if len(rbRetry) != 1 || rbRetry[0].Status != containment.StatusRolledBack {
 		t.Fatalf("expected retry StatusRolledBack, got %+v", rbRetry)
+	}
+
+	// 4. Directly query actual persisted SQLite rows to verify unique action_ids, consistent lifecycle_ids, and all states
+	qdb, err := sql.Open("sqlite", dbPath+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open read-only sqlite: %v", err)
+	}
+	defer qdb.Close()
+
+	rows, err := qdb.Query(`SELECT action_id, json_extract(raw_json, '$.lifecycle_id'), status FROM containment_actions ORDER BY sequence ASC`)
+	if err != nil {
+		t.Fatalf("query containment_actions: %v", err)
+	}
+	defer rows.Close()
+
+	seenActionIDs := map[string]bool{}
+	statusCounts := map[string]int{}
+	lifecycleStatuses := map[string][]string{}
+	for rows.Next() {
+		var aid, lcid, st string
+		if err := rows.Scan(&aid, &lcid, &st); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		if seenActionIDs[aid] {
+			t.Fatalf("duplicate action_id persisted in SQLite: %s", aid)
+		}
+		seenActionIDs[aid] = true
+		statusCounts[st]++
+		lifecycleStatuses[lcid] = append(lifecycleStatuses[lcid], st)
+	}
+	if statusCounts["intent_pending"] != 3 || statusCounts["active"] != 2 || statusCounts["apply_failed"] != 1 || statusCounts["rollback_failed"] != 1 || statusCounts["rolled_back"] != 2 {
+		t.Fatalf("unexpected persisted SQLite status counts: %+v", statusCounts)
+	}
+	if len(lifecycleStatuses) != 3 {
+		t.Fatalf("expected 3 distinct lifecycle_ids across 3 Execute calls, got %d (%+v)", len(lifecycleStatuses), lifecycleStatuses)
 	}
 }

@@ -1,0 +1,13 @@
+area,capability,evidence_category,status,notes
+eBPF Telemetry,Ring-buffer loss invariant H=S+D,Independently_Reproduced,Verified,"0 kernel/userspace drops across G2/G3/G4 runs"
+K8s Attribution,Pod/Namespace/Tenant provenance,Independently_Reproduced,Verified,"Admin namespace map + spoofed label resistance"
+Resource Telemetry,CPU/IO/CPU-PSI/IO-PSI accuracy,Independently_Reproduced,Verified,"1.38% aligned CPU diff; exact throttle/IO/PSI deltas"
+Memory PSI,Non-zero reclaim stall pressure,Untested_Live,Unverified,"Host OOM/swap disallowed in shared WSL2 lab"
+Correlation Engine,Co-located CPU contention vs controls,Independently_Reproduced,Verified,"7/7 conclusive lab agreement (7/13 finalized, 7/19 total)"
+Correlation Engine,Universal recall / F1 across arbitrary workloads,Not_Established,Unverified,"Cannot establish universal recall from emitted records alone"
+Containment Dry-Run,End-to-end correlation to dry_run_planned,Independently_Reproduced,Verified,"g4_run_20261217T_e2e_dryrun (1/1 dry_run_planned)"
+Containment Lifecycle,SQLite intent/active/rollback/retry,Mock_Validated,Verified,"TestContainmentSQLiteLifecycleWithoutPKCollisions"
+Containment Live,Multi-trial live bounded_enforce effectiveness,Untested_Live_Enforcement,Unverified,"Real enforcement disabled; G4_reversible is historical component proof only"
+Containment Watchdog,Crash-surviving SIGKILL expiration,Not_Implemented,Unverified,"In-process goroutine; restart relies on ReconcilePendingRollbacks"
+Monitoring Overhead,Daemon CPU% and RSS memory overhead,Unverified_Overhead,Unverified,"Not measured in G5 multi-trial benchmark"
+Sustained Throughput,High-rate sustained event throughput,Unverified_Throughput,Unverified,"Not benchmarked in G5"
