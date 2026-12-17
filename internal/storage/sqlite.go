@@ -59,6 +59,15 @@ func (s *SQLiteStorage) initSchema() error {
 		parent_cgroup_id INTEGER,
 		container_id TEXT,
 		container_name TEXT,
+		runtime TEXT DEFAULT '',
+		node_name TEXT DEFAULT '',
+		namespace TEXT DEFAULT '',
+		pod_name TEXT DEFAULT '',
+		pod_uid TEXT DEFAULT '',
+		tenant TEXT DEFAULT '',
+		tenant_source TEXT DEFAULT '',
+		attribution_source TEXT DEFAULT '',
+		attribution_confidence TEXT DEFAULT '',
 		tgid INTEGER NOT NULL,
 		parent_tgid INTEGER,
 		start_time_ns INTEGER NOT NULL,
@@ -83,6 +92,12 @@ func (s *SQLiteStorage) initSchema() error {
 		action TEXT,
 		container_id TEXT,
 		container_name TEXT,
+		runtime TEXT DEFAULT '',
+		node_name TEXT DEFAULT '',
+		namespace TEXT DEFAULT '',
+		pod_name TEXT DEFAULT '',
+		pod_uid TEXT DEFAULT '',
+		tenant TEXT DEFAULT '',
 		tgid INTEGER NOT NULL,
 		filename TEXT NOT NULL,
 		mitre_techniques TEXT,
@@ -101,6 +116,10 @@ func (s *SQLiteStorage) initSchema() error {
 		mode TEXT NOT NULL,
 		container_id TEXT,
 		container_name TEXT,
+		node_name TEXT DEFAULT '',
+		namespace TEXT DEFAULT '',
+		pod_name TEXT DEFAULT '',
+		tenant TEXT DEFAULT '',
 		tgid INTEGER NOT NULL,
 		success INTEGER NOT NULL,
 		message TEXT NOT NULL,
@@ -108,8 +127,63 @@ func (s *SQLiteStorage) initSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_mitigations_container ON mitigations(container_id);
 	`
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+
+	migrations := []struct {
+		table string
+		cols  []string
+	}{
+		{
+			table: "events",
+			cols:  []string{"runtime", "node_name", "namespace", "pod_name", "pod_uid", "tenant", "tenant_source", "attribution_source", "attribution_confidence"},
+		},
+		{
+			table: "alerts",
+			cols:  []string{"runtime", "node_name", "namespace", "pod_name", "pod_uid", "tenant"},
+		},
+		{
+			table: "mitigations",
+			cols:  []string{"node_name", "namespace", "pod_name", "tenant"},
+		},
+	}
+	for _, m := range migrations {
+		if err := s.ensureColumns(m.table, m.cols); err != nil {
+			return err
+		}
+	}
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_k8s ON events(namespace, pod_name, tenant);`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_alerts_k8s ON alerts(namespace, pod_name, tenant);`)
+	return nil
+}
+
+func (s *SQLiteStorage) ensureColumns(table string, cols []string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr == nil {
+			existing[strings.ToLower(name)] = true
+		}
+	}
+	_ = rows.Close()
+
+	for _, col := range cols {
+		if !existing[strings.ToLower(col)] {
+			if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT DEFAULT ''", table, col)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // WriteEvent stores a security event into SQLite.
@@ -126,9 +200,11 @@ func (s *SQLiteStorage) WriteEvent(event *telemetry.SecurityEvent) error {
 	query := `
 	INSERT OR REPLACE INTO events (
 		seq_num, timestamp_ns, captured_at, cgroup_id, parent_cgroup_id,
-		container_id, container_name, tgid, parent_tgid, start_time_ns,
+		container_id, container_name, runtime, node_name, namespace, pod_name, pod_uid,
+		tenant, tenant_source, attribution_source, attribution_confidence,
+		tgid, parent_tgid, start_time_ns,
 		comm, filename, exit_code, uid, euid, state, flags, raw_json
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	s.mu.Lock()
@@ -142,6 +218,15 @@ func (s *SQLiteStorage) WriteEvent(event *telemetry.SecurityEvent) error {
 		event.ParentCgroupID,
 		event.ContainerID,
 		event.ContainerName,
+		event.Runtime,
+		event.NodeName,
+		event.Namespace,
+		event.PodName,
+		event.PodUID,
+		event.Tenant,
+		event.TenantSource,
+		event.AttributionSource,
+		event.AttributionConfidence,
 		event.TGID,
 		event.ParentTGID,
 		event.StartTimeNS,
@@ -171,20 +256,33 @@ func (s *SQLiteStorage) WriteAlert(alert *detection.Alert) error {
 	query := `
 	INSERT OR REPLACE INTO alerts (
 		id, seq_num, rule_id, title, severity, action,
-		container_id, container_name, tgid, filename, mitre_techniques,
+		container_id, container_name, runtime, node_name, namespace, pod_name, pod_uid, tenant,
+		tgid, filename, mitre_techniques,
 		lineage, timestamp, raw_json
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	seqNum := uint64(0)
 	cID := ""
 	cName := ""
+	rtName := ""
+	nodeName := ""
+	nsName := ""
+	podName := ""
+	podUID := ""
+	tenant := ""
 	tgid := uint32(0)
 	filename := ""
 	if alert.Event != nil {
 		seqNum = alert.Event.SeqNum
 		cID = alert.Event.ContainerID
 		cName = alert.Event.ContainerName
+		rtName = alert.Event.Runtime
+		nodeName = alert.Event.NodeName
+		nsName = alert.Event.Namespace
+		podName = alert.Event.PodName
+		podUID = alert.Event.PodUID
+		tenant = alert.Event.Tenant
 		tgid = alert.Event.TGID
 		filename = alert.Event.Filename
 	}
@@ -203,6 +301,12 @@ func (s *SQLiteStorage) WriteAlert(alert *detection.Alert) error {
 		alert.MitigationAction,
 		cID,
 		cName,
+		rtName,
+		nodeName,
+		nsName,
+		podName,
+		podUID,
+		tenant,
 		tgid,
 		filename,
 		mitreStr,
@@ -222,8 +326,9 @@ func (s *SQLiteStorage) WriteMitigation(rec *mitigation.Record) error {
 	query := `
 	INSERT OR REPLACE INTO mitigations (
 		id, alert_id, rule_id, action_taken, mode,
-		container_id, container_name, tgid, success, message, timestamp
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+		container_id, container_name, node_name, namespace, pod_name, tenant,
+		tgid, success, message, timestamp
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 	`
 
 	succInt := 0
@@ -242,6 +347,10 @@ func (s *SQLiteStorage) WriteMitigation(rec *mitigation.Record) error {
 		rec.Mode,
 		rec.ContainerID,
 		rec.ContainerName,
+		rec.NodeName,
+		rec.Namespace,
+		rec.PodName,
+		rec.Tenant,
 		rec.TGID,
 		succInt,
 		rec.Message,

@@ -30,10 +30,10 @@ func DefaultConfig() Config {
 }
 
 // AttributionBuffer buffers events whose cgroup identity is not yet resolved,
-// re-evaluating them when Docker lifecycle events occur or expiring them on timeout.
+// re-evaluating them when runtime lifecycle events occur or expiring them on timeout.
 type AttributionBuffer struct {
 	cfg        Config
-	resolver   *container.ContainerResolver
+	resolver   container.Resolver
 	accounting *telemetry.TelemetryAccounting
 
 	mu          sync.Mutex
@@ -49,7 +49,7 @@ type AttributionBuffer struct {
 // NewAttributionBuffer creates an attribution buffer.
 func NewAttributionBuffer(
 	cfg Config,
-	resolver *container.ContainerResolver,
+	resolver container.Resolver,
 	accounting *telemetry.TelemetryAccounting,
 ) *AttributionBuffer {
 	return &AttributionBuffer{
@@ -73,34 +73,70 @@ func (ab *AttributionBuffer) Ingest(event *telemetry.SecurityEvent) {
 	info, state := ab.resolver.Resolve(event.CgroupID)
 
 	switch state {
+	case telemetry.AttributionFilteredForeignNode:
+		ab.accounting.AttributionFilteredForeign.Add(1)
+		return
+
+	case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping, telemetry.AttributionUnresolved:
+		ab.applyAttribution(event, info, state)
+		ab.emit(event)
+
+	case telemetry.AttributionPending:
+		ab.bufferPending(event)
+	}
+}
+
+func (ab *AttributionBuffer) applyAttribution(event *telemetry.SecurityEvent, info container.ContainerInfo, state telemetry.AttributionState) {
+	event.State = state
+	event.Runtime = info.Runtime
+	event.NodeName = info.NodeName
+	event.Namespace = info.Namespace
+	event.PodName = info.PodName
+	event.PodUID = info.PodUID
+	event.Tenant = info.Tenant
+	event.TenantSource = info.TenantSource
+	event.AttributionSource = info.AttributionSource
+	event.AttributionConfidence = info.AttributionConfidence
+	event.AttributionNote = info.AttributionNote
+
+	switch state {
 	case telemetry.AttributionResolved:
-		event.State = telemetry.AttributionResolved
 		event.ContainerID = info.ID
 		event.ContainerName = info.Name
 		event.Image = info.Image
 		event.CgroupPath = info.CgroupPath
 		ab.accounting.AttributionResolved.Add(1)
-		ab.emit(event)
 
 	case telemetry.AttributionHostConfirmed:
-		event.State = telemetry.AttributionHostConfirmed
-		event.ContainerName = "HOST"
-		event.ContainerID = "host"
-		event.CgroupPath = "/"
+		if info.Name != "" {
+			event.ContainerName = info.Name
+		} else {
+			event.ContainerName = "HOST"
+		}
+		if info.ID != "" {
+			event.ContainerID = info.ID
+		} else {
+			event.ContainerID = "host"
+		}
+		if info.CgroupPath != "" {
+			event.CgroupPath = info.CgroupPath
+		} else {
+			event.CgroupPath = "/"
+		}
 		ab.accounting.AttributionHost.Add(1)
-		ab.emit(event)
 
 	case telemetry.AttributionStaleMapping:
-		event.State = telemetry.AttributionStaleMapping
 		event.ContainerID = info.ID
 		event.ContainerName = info.Name
 		event.Image = info.Image
 		event.CgroupPath = info.CgroupPath
 		ab.accounting.AttributionStale.Add(1)
-		ab.emit(event)
 
-	case telemetry.AttributionPending:
-		ab.bufferPending(event)
+	case telemetry.AttributionUnresolved:
+		// Preserve any partial container/cgroup identifiers without guessing missing K8s/tenant fields.
+		event.ContainerID = info.ID
+		event.CgroupPath = info.CgroupPath
+		ab.accounting.AttributionUnresolved.Add(1)
 	}
 }
 
@@ -163,12 +199,7 @@ func (ab *AttributionBuffer) ResolveForCgroup(cgroupID uint64, info container.Co
 
 	for _, elem := range elements {
 		event := ab.pendingList.Remove(elem).(*telemetry.SecurityEvent)
-		event.State = telemetry.AttributionResolved
-		event.ContainerID = info.ID
-		event.ContainerName = info.Name
-		event.Image = info.Image
-		event.CgroupPath = info.CgroupPath
-		ab.accounting.AttributionResolved.Add(1)
+		ab.applyAttribution(event, info, telemetry.AttributionResolved)
 		ab.emit(event)
 	}
 
@@ -191,16 +222,15 @@ func (ab *AttributionBuffer) ExpireStale(now time.Time) {
 
 			// One final check before declaring UNRESOLVED
 			info, state := ab.resolver.Resolve(event.CgroupID)
-			if state == telemetry.AttributionResolved || state == telemetry.AttributionHostConfirmed {
-				event.State = state
-				event.ContainerID = info.ID
-				event.ContainerName = info.Name
-				event.Image = info.Image
-				event.CgroupPath = info.CgroupPath
-				ab.accounting.AttributionResolved.Add(1)
-			} else {
-				event.State = telemetry.AttributionUnresolved
-				ab.accounting.AttributionUnresolved.Add(1)
+			switch state {
+			case telemetry.AttributionFilteredForeignNode:
+				ab.accounting.AttributionFilteredForeign.Add(1)
+				elem = next
+				continue
+			case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping:
+				ab.applyAttribution(event, info, state)
+			default:
+				ab.applyAttribution(event, info, telemetry.AttributionUnresolved)
 			}
 			ab.emit(event)
 		} else {
@@ -245,16 +275,15 @@ func (ab *AttributionBuffer) FlushWithTimeout(timeout time.Duration) {
 		ab.cleanupCgroupIndex(event.CgroupID, elem)
 
 		info, state := ab.resolver.Resolve(event.CgroupID)
-		if state == telemetry.AttributionResolved || state == telemetry.AttributionHostConfirmed {
-			event.State = state
-			event.ContainerID = info.ID
-			event.ContainerName = info.Name
-			event.Image = info.Image
-			event.CgroupPath = info.CgroupPath
-			ab.accounting.AttributionResolved.Add(1)
-		} else {
-			event.State = telemetry.AttributionUnresolved
-			ab.accounting.AttributionUnresolved.Add(1)
+		switch state {
+		case telemetry.AttributionFilteredForeignNode:
+			ab.accounting.AttributionFilteredForeign.Add(1)
+			elem = next
+			continue
+		case telemetry.AttributionResolved, telemetry.AttributionHostConfirmed, telemetry.AttributionStaleMapping:
+			ab.applyAttribution(event, info, state)
+		default:
+			ab.applyAttribution(event, info, telemetry.AttributionUnresolved)
 		}
 
 		remaining := time.Until(deadline)

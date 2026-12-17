@@ -1,0 +1,4 @@
+NAME                         READY   STATUS    RESTARTS   AGE   IP           NODE                              NOMINATED NODE   READINESS GATES
+containerguard-agent-482qc   1/1     Running   0          5s    10.244.1.5   containerguard-g1-worker          <none>           <none>
+containerguard-agent-xggv9   1/1     Running   0          5s    10.244.0.7   containerguard-g1-control-plane   <none>           <none>
+containerguard-agent-zh5t8   1/1     Running   0          5s    10.244.2.5   containerguard-g1-worker2         <none>           <none>

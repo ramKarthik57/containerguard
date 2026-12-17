@@ -321,6 +321,7 @@
           <button onclick="runPreset('alerts')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Alerts</button>
           <button onclick="runPreset('mitigations')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Mitigations</button>
           <button onclick="runPreset('events')" class="text-xs px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-medium transition">Events</button>
+          <button onclick="runPreset('k8s_tenants')" class="text-xs px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-medium transition">K8s Tenants</button>
           <button onclick="runPreset('summary')" class="text-xs px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition">Rule Summary</button>
         </div>
       </div>
@@ -495,6 +496,12 @@
         list.innerHTML = events.map(e => {
           const cname = e.container_name || (e.container_id && e.container_id.length > 5 ? e.container_id.substring(0, 12) : 'host');
           const timeStr = formatTime(e.captured_at || e.timestamp);
+          const k8sLine = (e.namespace || e.pod_name || e.node_name)
+            ? `<div class="text-[10px] text-indigo-700 mt-1 truncate">K8s: NS=<span class="font-semibold">${escapeHtml(e.namespace || '-')}</span> Pod=<span class="font-semibold">${escapeHtml(e.pod_name || '-')}</span> Node=<span class="font-semibold">${escapeHtml(e.node_name || '-')}</span> Tenant=<span class="font-semibold">${escapeHtml(e.tenant || 'UNMAPPED')}</span></div>`
+            : '';
+          const stateBadge = e.attribution_state
+            ? ` &bull; <span class="font-semibold">${escapeHtml(e.attribution_state)}</span>`
+            : '';
           return `
             <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 hover:border-blue-300 transition">
               <div class="flex items-center justify-between mb-1">
@@ -502,7 +509,8 @@
                 <span class="text-[10px] font-mono text-slate-500">${escapeHtml(timeStr)}</span>
               </div>
               <div class="text-blue-700 font-mono text-[11px] truncate font-medium">${escapeHtml(e.filename || 'n/a')}</div>
-              <div class="text-[10px] text-slate-500 mt-1 truncate">Scope: <span class="font-semibold text-slate-700">${escapeHtml(cname)}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(e.tgid || e.pid || 0)}</span></div>
+              <div class="text-[10px] text-slate-500 mt-1 truncate">Scope: <span class="font-semibold text-slate-700">${escapeHtml(cname)}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(e.tgid || e.pid || 0)}</span>${stateBadge}</div>
+              ${k8sLine}
             </div>
           `;
         }).join('');
@@ -527,6 +535,9 @@
           const act = a.action || a.mitigation_action || 'alert';
           const target = a.container_name || (a.event && a.event.container_name) || (a.container_id && a.container_id.length > 5 ? a.container_id.substring(0, 12) : 'host');
           const timeStr = formatTime(a.timestamp);
+          const k8sMeta = (a.namespace || a.pod_name || a.node_name)
+            ? `<div class="text-[10px] text-indigo-700 mt-1 truncate">NS: <span class="font-semibold">${escapeHtml(a.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(a.pod_name || '-')}</span> &bull; Node: <span class="font-semibold">${escapeHtml(a.node_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(a.tenant || 'UNMAPPED')}</span></div>`
+            : '';
           return `
             <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 hover:border-red-300 transition">
               <div class="flex items-center justify-between mb-1.5">
@@ -538,6 +549,7 @@
               </div>
               <div class="text-slate-900 font-semibold text-xs font-sans">${escapeHtml(a.title)}</div>
               <div class="text-[11px] text-slate-500 mt-1.5 truncate">Target: <span class="font-semibold text-slate-800">${escapeHtml(target)}</span> &bull; Action: <span class="text-blue-700 font-semibold uppercase">${escapeHtml(act)}</span></div>
+              ${k8sMeta}
             </div>
           `;
         }).join('');
@@ -562,6 +574,9 @@
         list.innerHTML = mitigs.map(m => {
           const act = m.action_taken || m.action || 'alert';
           const timeStr = formatTime(m.timestamp);
+          const k8sMeta = (m.namespace || m.pod_name || m.tenant)
+            ? `<div class="text-[10px] text-indigo-700 mt-0.5 truncate">NS: <span class="font-semibold">${escapeHtml(m.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(m.pod_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(m.tenant || 'UNMAPPED')}</span></div>`
+            : '';
           return `
             <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 hover:border-emerald-300 transition">
               <div class="flex items-center justify-between mb-1.5">
@@ -573,6 +588,7 @@
               </div>
               <div class="text-slate-700 text-[11px] truncate">${escapeHtml(m.message)}</div>
               <div class="text-[10px] text-slate-500 mt-1 truncate">Action: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(act)}</span> &bull; Mode: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(m.mode || 'audit')}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(m.tgid || 0)}</span></div>
+              ${k8sMeta}
             </div>
           `;
         }).join('');

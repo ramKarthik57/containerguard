@@ -1,0 +1,64 @@
+# HELP containerguard_hook_calls_total Total eBPF tracepoint hook invocations in kernel
+# TYPE containerguard_hook_calls_total counter
+containerguard_hook_calls_total 212
+
+# HELP containerguard_ringbuf_submitted_total Total events submitted to BPF ring buffer
+# TYPE containerguard_ringbuf_submitted_total counter
+containerguard_ringbuf_submitted_total 212
+
+# HELP containerguard_ringbuf_reserve_drops_total Total events dropped in kernel due to ring buffer saturation
+# TYPE containerguard_ringbuf_reserve_drops_total counter
+containerguard_ringbuf_reserve_drops_total 0
+
+# HELP containerguard_events_processed_total Total events processed through userspace pipeline
+# TYPE containerguard_events_processed_total counter
+containerguard_events_processed_total 195
+
+# HELP containerguard_sequence_gaps_total Sequence number anomalies detected by ingester
+# TYPE containerguard_sequence_gaps_total counter
+containerguard_sequence_gaps_total 0
+
+# HELP containerguard_loss_invariant_satisfied 1 if Hooks == Submissions + Drops, 0 if violated
+# TYPE containerguard_loss_invariant_satisfied gauge
+containerguard_loss_invariant_satisfied 1
+
+# HELP containerguard_alerts_total Total intrusion alerts triggered
+# TYPE containerguard_alerts_total counter
+containerguard_alerts_total{rule_id="CG-RULE-002",severity="HIGH"} 6
+containerguard_alerts_total{rule_id="CG-RULE-003",severity="MEDIUM"} 7
+
+# HELP containerguard_mitigations_total Total runtime containment actions executed
+# TYPE containerguard_mitigations_total counter
+containerguard_mitigations_total{action="alert",success="true"} 13
+
+# HELP containerguard_persistence_attempted_total Total persistence batch writes attempted
+# TYPE containerguard_persistence_attempted_total counter
+containerguard_persistence_attempted_total 221
+
+# HELP containerguard_persistence_succeeded_total Total persistence batch writes succeeded
+# TYPE containerguard_persistence_succeeded_total counter
+containerguard_persistence_succeeded_total 221
+
+# HELP containerguard_persistence_failed_total Total persistence batch writes failed
+# TYPE containerguard_persistence_failed_total counter
+containerguard_persistence_failed_total 0
+
+# HELP containerguard_attribution_resolved_total Total events attributed to a container or pod
+# TYPE containerguard_attribution_resolved_total counter
+containerguard_attribution_resolved_total 51
+
+# HELP containerguard_attribution_unresolved_total Total events remaining unresolved (metadata unavailable or unassigned)
+# TYPE containerguard_attribution_unresolved_total counter
+containerguard_attribution_unresolved_total 1
+
+# HELP containerguard_attribution_host_confirmed_total Total host or node-infrastructure events excluded cleanly
+# TYPE containerguard_attribution_host_confirmed_total counter
+containerguard_attribution_host_confirmed_total 143
+
+# HELP containerguard_attribution_stale_mapping_total Total events resolved to invalidated/restarted stale containers
+# TYPE containerguard_attribution_stale_mapping_total counter
+containerguard_attribution_stale_mapping_total 0
+
+# HELP containerguard_attribution_filtered_foreign_node_total Total events filtered by shared-kernel node-cgroup scope or external cluster isolation
+# TYPE containerguard_attribution_filtered_foreign_node_total counter
+containerguard_attribution_filtered_foreign_node_total 18

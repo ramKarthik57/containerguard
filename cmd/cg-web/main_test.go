@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,12 +277,68 @@ func TestWebAllowlistedBoundedQuery(t *testing.T) {
 		t.Errorf("expected 400 for limit=500, got %d", limRec.Code)
 	}
 
-	for _, preset := range []string{"alerts", "mitigations", "events", "summary"} {
+	for _, preset := range []string{"alerts", "mitigations", "events", "summary", "k8s_tenants"} {
 		pReq := httptest.NewRequest(http.MethodGet, "/api/query?preset="+preset+"&limit=5", nil)
 		pRec := httptest.NewRecorder()
 		handler.ServeHTTP(pRec, pReq)
 		if pRec.Code != http.StatusOK {
 			t.Errorf("expected 200 for preset=%s, got %d: %s", preset, pRec.Code, pRec.Body.String())
+		}
+	}
+}
+
+func TestWebKubernetesMetadataAndTenantPreset(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "k8s_evidence.db")
+	store, err := storage.NewSQLiteStorage(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage failed: %v", err)
+	}
+	ev := &telemetry.SecurityEvent{
+		SeqNum:        10,
+		KernelTimeNS:  5000,
+		CapturedAt:    time.Now(),
+		CgroupID:      777,
+		ContainerID:   "cid-k8s-1",
+		ContainerName: "cg-tenant-alpha/alpha-api/api",
+		Runtime:       "containerd",
+		NodeName:      "containerguard-g1-worker",
+		Namespace:     "cg-tenant-alpha",
+		PodName:       "alpha-api",
+		PodUID:        "aaaa-1111",
+		Tenant:        "alpha-corp",
+		TenantSource:  "pod_label:containerguard.io/tenant",
+		TGID:          900,
+		StartTimeNS:   100,
+		Comm:          "sh",
+		Filename:      "/tmp/mal.sh",
+		State:         telemetry.AttributionResolved,
+	}
+	_ = store.WriteEvent(ev)
+	_ = store.WriteAlert(&detection.Alert{
+		ID: "ALERT-K8S-1", RuleID: "CG-RULE-002", Title: "Writable Exec", Severity: detection.SeverityHigh,
+		MitigationAction: "alert", Timestamp: time.Now(), Event: ev,
+	})
+	_ = store.Close()
+
+	srv := NewServer(Config{BindAddr: "127.0.0.1", Port: 8080, DBPath: dbPath})
+	srv.initDB()
+	defer srv.db.Close()
+	handler := srv.Handler()
+
+	for _, tc := range []struct {
+		url      string
+		expected string
+	}{
+		{"/api/events?limit=5", `"tenant":"alpha-corp"`},
+		{"/api/alerts", `"namespace":"cg-tenant-alpha"`},
+		{"/api/query?preset=k8s_tenants&limit=5", `"alpha-api"`},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.expected) {
+			t.Fatalf("endpoint %s expected substring %q (code=%d): %s", tc.url, tc.expected, rec.Code, rec.Body.String())
 		}
 	}
 }

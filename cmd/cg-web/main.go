@@ -52,6 +52,7 @@ type Server struct {
 	lastScrape map[string]float64
 	lastStatus []byte
 	simSem     chan struct{}
+	hasK8sCols bool
 }
 
 type StatusResponse struct {
@@ -315,9 +316,31 @@ func (s *Server) initDB() {
 		db, err := sql.Open("sqlite", s.cfg.DBPath+"?mode=ro&_journal=WAL")
 		if err == nil {
 			s.db = db
-			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s", s.cfg.DBPath)
+			s.hasK8sCols = s.detectK8sColumns(db)
+			log.Printf("[cg-web] Opened SQLite database in read-only WAL mode: %s (k8s_schema=%v)", s.cfg.DBPath, s.hasK8sCols)
 		}
 	}
+}
+
+func (s *Server) detectK8sColumns(db *sql.DB) bool {
+	rows, err := db.Query("PRAGMA table_info(events)")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr == nil {
+			if strings.EqualFold(name, "pod_uid") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) scrapeMetrics() map[string]float64 {
@@ -499,28 +522,43 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.db != nil {
-		rows, err := s.db.Query(`SELECT seq_num, timestamp_ns, captured_at, tgid, comm, filename, container_id, container_name FROM events ORDER BY seq_num DESC LIMIT ?`, limit)
+		query := `SELECT seq_num, timestamp_ns, captured_at, tgid, comm, filename, container_id, container_name, state FROM events ORDER BY seq_num DESC LIMIT ?`
+		if s.hasK8sCols {
+			query = `SELECT seq_num, timestamp_ns, captured_at, tgid, comm, filename, container_id, container_name, state, runtime, node_name, namespace, pod_name, pod_uid, tenant, attribution_confidence FROM events ORDER BY seq_num DESC LIMIT ?`
+		}
+		rows, err := s.db.Query(query, limit)
 		if err == nil {
 			defer rows.Close()
 			var events []map[string]interface{}
 			for rows.Next() {
-				var seq int64
-				var ts int64
-				var capturedAt string
+				var seq, ts int64
+				var capturedAt, comm, filename, cid, cname, stateStr string
+				var rtName, nodeName, nsName, podName, podUID, tenant, confidence string
 				var tgid uint32
-				var comm, filename, cid, cname string
-				_ = rows.Scan(&seq, &ts, &capturedAt, &tgid, &comm, &filename, &cid, &cname)
+				if s.hasK8sCols {
+					_ = rows.Scan(&seq, &ts, &capturedAt, &tgid, &comm, &filename, &cid, &cname, &stateStr, &rtName, &nodeName, &nsName, &podName, &podUID, &tenant, &confidence)
+				} else {
+					_ = rows.Scan(&seq, &ts, &capturedAt, &tgid, &comm, &filename, &cid, &cname, &stateStr)
+				}
 				events = append(events, map[string]interface{}{
-					"id":             seq,
-					"seq_num":        seq,
-					"timestamp_ns":   ts,
-					"captured_at":    capturedAt,
-					"pid":            tgid,
-					"tgid":           tgid,
-					"comm":           comm,
-					"filename":       filename,
-					"container_id":   cid,
-					"container_name": cname,
+					"id":                     seq,
+					"seq_num":                seq,
+					"timestamp_ns":           ts,
+					"captured_at":            capturedAt,
+					"pid":                    tgid,
+					"tgid":                   tgid,
+					"comm":                   comm,
+					"filename":               filename,
+					"container_id":           cid,
+					"container_name":         cname,
+					"attribution_state":      stateStr,
+					"runtime":                rtName,
+					"node_name":              nodeName,
+					"namespace":              nsName,
+					"pod_name":               podName,
+					"pod_uid":                podUID,
+					"tenant":                 tenant,
+					"attribution_confidence": confidence,
 				})
 			}
 			_ = json.NewEncoder(w).Encode(events)
@@ -552,14 +590,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.db != nil {
-		rows, err := s.db.Query(`SELECT id, seq_num, rule_id, title, severity, action, container_id, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT 50`)
+		query := `SELECT id, seq_num, rule_id, title, severity, action, container_id, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT 50`
+		if s.hasK8sCols {
+			query = `SELECT id, seq_num, rule_id, title, severity, action, container_id, container_name, runtime, node_name, namespace, pod_name, pod_uid, tenant, timestamp FROM alerts ORDER BY seq_num DESC LIMIT 50`
+		}
+		rows, err := s.db.Query(query)
 		if err == nil {
 			defer rows.Close()
 			var alerts []map[string]interface{}
 			for rows.Next() {
 				var id, ruleID, title, severity, action, cid, cname, ts string
+				var rtName, nodeName, nsName, podName, podUID, tenant string
 				var seq int64
-				_ = rows.Scan(&id, &seq, &ruleID, &title, &severity, &action, &cid, &cname, &ts)
+				if s.hasK8sCols {
+					_ = rows.Scan(&id, &seq, &ruleID, &title, &severity, &action, &cid, &cname, &rtName, &nodeName, &nsName, &podName, &podUID, &tenant, &ts)
+				} else {
+					_ = rows.Scan(&id, &seq, &ruleID, &title, &severity, &action, &cid, &cname, &ts)
+				}
 				alerts = append(alerts, map[string]interface{}{
 					"id":             id,
 					"seq_num":        seq,
@@ -569,6 +616,12 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 					"action":         action,
 					"container_id":   cid,
 					"container_name": cname,
+					"runtime":        rtName,
+					"node_name":      nodeName,
+					"namespace":      nsName,
+					"pod_name":       podName,
+					"pod_uid":        podUID,
+					"tenant":         tenant,
 					"timestamp":      ts,
 				})
 			}
@@ -597,15 +650,24 @@ func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if s.db != nil {
-		rows, err := s.db.Query(`SELECT id, alert_id, rule_id, action_taken, mode, container_id, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT 50`)
+		query := `SELECT id, alert_id, rule_id, action_taken, mode, container_id, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT 50`
+		if s.hasK8sCols {
+			query = `SELECT id, alert_id, rule_id, action_taken, mode, container_id, container_name, node_name, namespace, pod_name, tenant, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT 50`
+		}
+		rows, err := s.db.Query(query)
 		if err == nil {
 			defer rows.Close()
 			var mitigations []map[string]interface{}
 			for rows.Next() {
 				var id, alertID, ruleID, actionTaken, mode, cid, cname, message, ts string
+				var nodeName, nsName, podName, tenant string
 				var tgid uint32
 				var success int
-				_ = rows.Scan(&id, &alertID, &ruleID, &actionTaken, &mode, &cid, &cname, &tgid, &success, &message, &ts)
+				if s.hasK8sCols {
+					_ = rows.Scan(&id, &alertID, &ruleID, &actionTaken, &mode, &cid, &cname, &nodeName, &nsName, &podName, &tenant, &tgid, &success, &message, &ts)
+				} else {
+					_ = rows.Scan(&id, &alertID, &ruleID, &actionTaken, &mode, &cid, &cname, &tgid, &success, &message, &ts)
+				}
 				mitigations = append(mitigations, map[string]interface{}{
 					"id":             id,
 					"alert_id":       alertID,
@@ -614,6 +676,10 @@ func (s *Server) handleMitigations(w http.ResponseWriter, r *http.Request) {
 					"mode":           mode,
 					"container_id":   cid,
 					"container_name": cname,
+					"node_name":      nodeName,
+					"namespace":      nsName,
+					"pod_name":       podName,
+					"tenant":         tenant,
 					"tgid":           tgid,
 					"success":        success == 1,
 					"message":        message,
@@ -872,6 +938,15 @@ var allowlistedPresets = map[string]string{
 	"mitigations": "SELECT id, alert_id, rule_id, action_taken, mode, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
 	"events":      "SELECT seq_num, comm, filename, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
 	"summary":     "SELECT rule_id, severity, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity ORDER BY total DESC LIMIT ?",
+	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
+}
+
+var allowlistedK8sPresets = map[string]string{
+	"alerts":      "SELECT id, seq_num, rule_id, title, severity, action, node_name, namespace, pod_name, tenant, container_name, timestamp FROM alerts ORDER BY seq_num DESC LIMIT ?",
+	"mitigations": "SELECT id, alert_id, rule_id, action_taken, mode, node_name, namespace, pod_name, tenant, container_name, tgid, success, message, timestamp FROM mitigations ORDER BY rowid DESC LIMIT ?",
+	"events":      "SELECT seq_num, comm, filename, runtime, node_name, namespace, pod_name, tenant, state, container_name, captured_at FROM events ORDER BY seq_num DESC LIMIT ?",
+	"summary":     "SELECT rule_id, severity, COALESCE(NULLIF(tenant,''),'-') AS tenant, COUNT(*) AS total FROM alerts GROUP BY rule_id, severity, tenant ORDER BY total DESC LIMIT ?",
+	"k8s_tenants": "SELECT COALESCE(NULLIF(tenant,''),'UNMAPPED') AS tenant, namespace, pod_name, node_name, state, COUNT(*) AS events FROM events WHERE namespace != '' OR pod_name != '' GROUP BY tenant, namespace, pod_name, node_name, state ORDER BY events DESC LIMIT ?",
 }
 
 func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
@@ -883,9 +958,8 @@ func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reject arbitrary raw SQL queries; require allowlisted preset templates.
 	if rawQ := strings.TrimSpace(r.URL.Query().Get("q")); rawQ != "" {
-		http.Error(w, "Raw SQL queries are disabled; use allowlisted ?preset=alerts|mitigations|events|summary", http.StatusForbidden)
+		http.Error(w, "Raw SQL queries are disabled; use allowlisted ?preset=alerts|mitigations|events|summary|k8s_tenants", http.StatusForbidden)
 		return
 	}
 
@@ -894,9 +968,13 @@ func (s *Server) handleSQLQuery(w http.ResponseWriter, r *http.Request) {
 		preset = "alerts"
 	}
 
-	sqlTemplate, ok := allowlistedPresets[preset]
+	presetMap := allowlistedPresets
+	if s.hasK8sCols {
+		presetMap = allowlistedK8sPresets
+	}
+	sqlTemplate, ok := presetMap[preset]
 	if !ok {
-		http.Error(w, "Invalid preset; allowed values: alerts, mitigations, events, summary", http.StatusBadRequest)
+		http.Error(w, "Invalid preset; allowed values: alerts, mitigations, events, summary, k8s_tenants", http.StatusBadRequest)
 		return
 	}
 

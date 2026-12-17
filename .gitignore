@@ -23,6 +23,8 @@ docs/evidence/live_run_*/
 docs/evidence/demo_run_*/
 docs/evidence/*.db*
 docs/evidence/*.jsonl
+docs/evidence/gate_g1/live_smoke/*.db*
+docs/evidence/gate_g1/live_smoke/*.jsonl
 build/
 *.tar.gz
 

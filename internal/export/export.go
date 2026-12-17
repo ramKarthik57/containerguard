@@ -413,7 +413,28 @@ func (e *MultiSinkExporter) handlePrometheusMetrics(w http.ResponseWriter, r *ht
 
 	fmt.Fprintf(w, "# HELP containerguard_persistence_failed_total Total persistence batch writes failed\n")
 	fmt.Fprintf(w, "# TYPE containerguard_persistence_failed_total counter\n")
-	fmt.Fprintf(w, "containerguard_persistence_failed_total %d\n", e.persistenceFailed.Load())
+	fmt.Fprintf(w, "containerguard_persistence_failed_total %d\n\n", e.persistenceFailed.Load())
+
+	// 6. Runtime & Kubernetes Attribution Accounting
+	fmt.Fprintf(w, "# HELP containerguard_attribution_resolved_total Total events attributed to a container or pod\n")
+	fmt.Fprintf(w, "# TYPE containerguard_attribution_resolved_total counter\n")
+	fmt.Fprintf(w, "containerguard_attribution_resolved_total %d\n\n", snap.AttributionResolved)
+
+	fmt.Fprintf(w, "# HELP containerguard_attribution_unresolved_total Total events remaining unresolved (metadata unavailable or unassigned)\n")
+	fmt.Fprintf(w, "# TYPE containerguard_attribution_unresolved_total counter\n")
+	fmt.Fprintf(w, "containerguard_attribution_unresolved_total %d\n\n", snap.AttributionUnresolved)
+
+	fmt.Fprintf(w, "# HELP containerguard_attribution_host_confirmed_total Total host or node-infrastructure events excluded cleanly\n")
+	fmt.Fprintf(w, "# TYPE containerguard_attribution_host_confirmed_total counter\n")
+	fmt.Fprintf(w, "containerguard_attribution_host_confirmed_total %d\n\n", snap.AttributionHost)
+
+	fmt.Fprintf(w, "# HELP containerguard_attribution_stale_mapping_total Total events resolved to invalidated/restarted stale containers\n")
+	fmt.Fprintf(w, "# TYPE containerguard_attribution_stale_mapping_total counter\n")
+	fmt.Fprintf(w, "containerguard_attribution_stale_mapping_total %d\n\n", snap.AttributionStale)
+
+	fmt.Fprintf(w, "# HELP containerguard_attribution_filtered_foreign_node_total Total events filtered by shared-kernel node-cgroup scope or external cluster isolation\n")
+	fmt.Fprintf(w, "# TYPE containerguard_attribution_filtered_foreign_node_total counter\n")
+	fmt.Fprintf(w, "containerguard_attribution_filtered_foreign_node_total %d\n", snap.AttributionFilteredForeign)
 }
 
 // Close flushes and closes active export files.

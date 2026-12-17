@@ -18,6 +18,7 @@ import (
 	"cg-smoke-test/internal/container"
 	"cg-smoke-test/internal/detection"
 	"cg-smoke-test/internal/export"
+	"cg-smoke-test/internal/k8s"
 	"cg-smoke-test/internal/lineage"
 	"cg-smoke-test/internal/mitigation"
 	"cg-smoke-test/internal/network"
@@ -127,6 +128,13 @@ func main() {
 	backpressureDelayMS := flag.Int("backpressure-delay-ms", 0, "Benchmark backpressure: delay each sample read by N ms")
 	enableTUI := flag.Bool("tui", false, "Enable live interactive terminal dashboard")
 	mitigationMode := flag.String("mode", "", "Override mitigation mode ('audit' or 'enforce')")
+	k8sEnabled := flag.Bool("k8s", false, "Enable Kubernetes pod, node, namespace, and explicit tenant attribution")
+	k8sInCluster := flag.Bool("k8s-in-cluster", false, "Use in-cluster Kubernetes ServiceAccount credentials")
+	k8sKubeconfig := flag.String("kubeconfig", "", "Path to kubeconfig file for Kubernetes discovery")
+	k8sClusterName := flag.String("k8s-cluster-name", "", "Target kind/Kubernetes cluster name for external-cluster isolation")
+	k8sNodeName := flag.String("k8s-node-name", "", "Local Kubernetes Node name (defaults to NODE_NAME env var if set)")
+	k8sNodeScope := flag.Bool("k8s-node-cgroup-scope", false, "Filter foreign-node cgroups when running DaemonSet on a shared kernel")
+	cgroupRoot := flag.String("cgroup-root", "", "Override cgroup v2 root directory (default /sys/fs/cgroup)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -177,22 +185,96 @@ func main() {
 	networkCorrelator := network.NewCorrelator()
 	sessionInspector := session.NewInspector()
 
-	// 6. Connect to Docker Engine
-	dockerClient, err := mobyclient.New(mobyclient.FromEnv)
-	if err != nil {
-		log.Printf("[container] warning: connecting to Docker Engine: %v (operating in standalone cgroup mode)", err)
-	} else {
-		defer dockerClient.Close()
+	// 6. Connect to Docker Engine only if socket is reachable (avoid reconnect spam inside containerd K8s pods)
+	var dockerClient container.DockerEngineClient
+	dockerSock := os.Getenv("DOCKER_HOST")
+	if !*k8sInCluster || dockerSock != "" {
+		if dc, err := mobyclient.New(mobyclient.FromEnv); err == nil {
+			pingCtx, pingCancel := context.WithTimeout(ctx, 1*time.Second)
+			if _, pErr := dc.Ping(pingCtx, mobyclient.PingOptions{}); pErr == nil {
+				dockerClient = dc
+				defer dc.Close()
+			} else {
+				_ = dc.Close()
+				log.Printf("[container] Docker Engine unreachable (%v); operating in Kubernetes/cgroup mode", pErr)
+			}
+			pingCancel()
+		}
 	}
 
-	// 7. Initialize Container Resolver
-	resolver := container.NewContainerResolver(dockerClient)
-	resolver.Start(ctx)
+	// 7. Initialize Container / Kubernetes Hybrid Resolver
+	var dockerResolver *container.ContainerResolver
+	if dockerClient != nil {
+		dockerResolver = container.NewContainerResolver(dockerClient)
+		dockerResolver.Start(ctx)
+	}
+
+	kCfg := activePolicy.Kubernetes
+	if *k8sEnabled || *k8sInCluster || *k8sKubeconfig != "" {
+		kCfg.Enabled = true
+	}
+	if *k8sInCluster {
+		kCfg.InCluster = true
+	}
+	if *k8sKubeconfig != "" {
+		kCfg.KubeconfigPath = *k8sKubeconfig
+	}
+	if *k8sClusterName != "" {
+		kCfg.ClusterName = *k8sClusterName
+	}
+	if *k8sNodeName != "" {
+		kCfg.NodeName = *k8sNodeName
+	} else if kCfg.NodeName == "" {
+		kCfg.NodeName = os.Getenv("NODE_NAME")
+	}
+	if *k8sNodeScope {
+		kCfg.NodeCgroupScope = true
+	}
+	if *cgroupRoot != "" {
+		kCfg.CgroupRoot = *cgroupRoot
+	}
+
+	var activeResolver container.Resolver = dockerResolver
+	if kCfg.Enabled {
+		var kClient k8s.APIClient
+		httpClient, kErr := k8s.NewClient(k8s.ClientConfig{
+			InCluster:      kCfg.InCluster,
+			KubeconfigPath: kCfg.KubeconfigPath,
+			Timeout:        5 * time.Second,
+		})
+		if kErr != nil {
+			log.Printf("[k8s] warning: Kubernetes API client unavailable (%v); pod metadata will fail closed as UNRESOLVED", kErr)
+		} else {
+			kClient = httpClient
+		}
+
+		resCfg := k8s.ResolverConfig{
+			ClusterName:            kCfg.ClusterName,
+			NodeName:               kCfg.NodeName,
+			NodeCgroupScope:        kCfg.NodeCgroupScope,
+			CgroupRoot:             kCfg.CgroupRoot,
+			SyncInterval:           kCfg.SyncInterval,
+			IgnoreExternalClusters: kCfg.IgnoreExternalClusters,
+			ExcludedKindNodeIDs:    k8s.DetectExcludedKindNodes(ctx, dockerClient, kCfg.ClusterName),
+			Tenant: k8s.TenantConfig{
+				PodLabelKeys:       kCfg.TenantPodLabelKeys,
+				NamespaceLabelKeys: kCfg.TenantNSLabelKeys,
+				NamespaceMap:       kCfg.TenantNamespaceMap,
+			},
+		}
+		kResolver := k8s.NewResolver(resCfg, kClient)
+		kResolver.SetSelfCgroupInode(k8s.ReadSelfCgroupInode(kCfg.CgroupRoot))
+		_ = kResolver.Start(ctx)
+		sk := kResolver.SharedKernel()
+		log.Printf("[k8s] Attribution enabled (cluster=%q, node=%q, node_scope=%v, excluded_external_nodes=%d, topology=%s)",
+			kCfg.ClusterName, kCfg.NodeName, kCfg.NodeCgroupScope, len(resCfg.ExcludedKindNodeIDs), sk.Summary)
+		activeResolver = k8s.NewHybridResolver(ctx, dockerResolver, kResolver)
+	}
 
 	// 8. Initialize Attribution Pipeline
 	pipelineCfg := pipeline.DefaultConfig()
 	pipelineCfg.PendingTTL = activePolicy.Daemon.PendingTTL
-	buffer := pipeline.NewAttributionBuffer(pipelineCfg, resolver, accounting)
+	buffer := pipeline.NewAttributionBuffer(pipelineCfg, activeResolver, accounting)
 	ingester := pipeline.NewIngester(buffer, accounting)
 	go buffer.Run(ctx)
 
@@ -232,6 +314,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				_ = bpfCollector.PollKernelMetrics()
 				snap := accounting.Snapshot()
 				if liveMon != nil {
 					liveMon.Render(snap, mitigEngine.Mode())
@@ -245,6 +328,59 @@ func main() {
 
 	// 13. Dispatch and processing loop
 	log.Println("[containerguard] Telemetry pipeline active. Awaiting container events...")
+
+	processEvent := func(event *telemetry.SecurityEvent, duringDrain bool) {
+		lineageTracker.RecordExec(event)
+
+		sessInfo := sessionInspector.Inspect(event)
+		if sessInfo.IsInteractive {
+			event.CommTruncated = false
+		}
+		netCorr := networkCorrelator.Correlate(event)
+
+		if liveMon != nil && !duringDrain {
+			liveMon.RecordEvent(event)
+		}
+
+		alerts := detectionEngine.Evaluate(event)
+		for _, alert := range alerts {
+			if netCorr.PotentialReverseShell {
+				alert.Description += fmt.Sprintf(" | Network Indicator: %s", netCorr.ReverseShellDetails)
+				alert.MitreTechniques = append(alert.MitreTechniques, "T1059", "T1071")
+			}
+
+			if liveMon != nil && !duringDrain {
+				liveMon.RecordAlert(alert)
+			} else if !duringDrain {
+				log.Printf("[ALERT] [%s] %s: %s (Container: %s, NS: %s, Pod: %s, Tenant: %s, Node: %s, Exec: %s, Action: %s)",
+					alert.Severity, alert.RuleID, alert.Title, event.ContainerName, event.Namespace, event.PodName, event.Tenant, event.NodeName, event.Filename, alert.MitigationAction)
+			}
+
+			mitigRec := mitigEngine.Execute(alert)
+			if mitigRec != nil {
+				if liveMon != nil && !duringDrain {
+					liveMon.RecordMitigation(mitigRec)
+				}
+				if err := exporter.ExportMitigation(mitigRec); err != nil {
+					log.Printf("[export] error persisting mitigation %s: %v", mitigRec.ID, err)
+				}
+			}
+
+			if err := exporter.ExportAlert(alert); err != nil {
+				log.Printf("[export] error persisting alert %s: %v", alert.ID, err)
+			}
+		}
+
+		if liveMon == nil && !duringDrain {
+			fmt.Println(event.String())
+		}
+		if err := exporter.ExportEvent(event); err != nil {
+			log.Printf("[export] error persisting event seq=%d: %v", event.SeqNum, err)
+			accounting.ProcessingFailures.Add(1)
+		} else {
+			accounting.EventsProcessed.Add(1)
+		}
+	}
 
 	outChan := buffer.Output()
 	for {
@@ -275,25 +411,7 @@ func main() {
 					if !ok {
 						break drainLoop
 					}
-					lineageTracker.RecordExec(event)
-					alerts := detectionEngine.Evaluate(event)
-					for _, alert := range alerts {
-						mitigRec := mitigEngine.Execute(alert)
-						if mitigRec != nil {
-							if err := exporter.ExportMitigation(mitigRec); err != nil {
-								log.Printf("[export] error persisting mitigation %s during drain: %v", mitigRec.ID, err)
-							}
-						}
-						if err := exporter.ExportAlert(alert); err != nil {
-							log.Printf("[export] error persisting alert %s during drain: %v", alert.ID, err)
-						}
-					}
-					if err := exporter.ExportEvent(event); err != nil {
-						log.Printf("[export] error persisting event seq=%d during drain: %v", event.SeqNum, err)
-						accounting.ProcessingFailures.Add(1)
-					} else {
-						accounting.EventsProcessed.Add(1)
-					}
+					processEvent(event, true)
 				case <-drainDeadline.C:
 					log.Println("[containerguard] Drain deadline elapsed during shutdown.")
 					break drainLoop
@@ -318,64 +436,7 @@ func main() {
 			if !ok {
 				return
 			}
-
-			// Record event in lineage tracker
-			lineageTracker.RecordExec(event)
-
-			// Phase II Context Enrichments: Session/TTY and Network Correlation
-			sessInfo := sessionInspector.Inspect(event)
-			if sessInfo.IsInteractive {
-				event.CommTruncated = false // ensure flags carry through
-			}
-			netCorr := networkCorrelator.Correlate(event)
-
-			// Record in live TUI if enabled
-			if liveMon != nil {
-				liveMon.RecordEvent(event)
-			}
-
-			// Evaluate deterministic detection rules
-			alerts := detectionEngine.Evaluate(event)
-			for _, alert := range alerts {
-				// Enrich alert with network correlation if reverse shell or external socket detected
-				if netCorr.PotentialReverseShell {
-					alert.Description += fmt.Sprintf(" | Network Indicator: %s", netCorr.ReverseShellDetails)
-					alert.MitreTechniques = append(alert.MitreTechniques, "T1059", "T1071")
-				}
-
-				if liveMon != nil {
-					liveMon.RecordAlert(alert)
-				} else {
-					log.Printf("[ALERT] [%s] %s: %s (Container: %s, Exec: %s, Action: %s)",
-						alert.Severity, alert.RuleID, alert.Title, event.ContainerName, event.Filename, alert.MitigationAction)
-				}
-
-				// Execute Active Runtime Containment (fail-closed / audit-safe)
-				mitigRec := mitigEngine.Execute(alert)
-				if mitigRec != nil {
-					if liveMon != nil {
-						liveMon.RecordMitigation(mitigRec)
-					}
-					if err := exporter.ExportMitigation(mitigRec); err != nil {
-						log.Printf("[export] error persisting mitigation %s: %v", mitigRec.ID, err)
-					}
-				}
-
-				if err := exporter.ExportAlert(alert); err != nil {
-					log.Printf("[export] error persisting alert %s: %v", alert.ID, err)
-				}
-			}
-
-			// Format and emit telemetry record
-			if liveMon == nil {
-				fmt.Println(event.String())
-			}
-			if err := exporter.ExportEvent(event); err != nil {
-				log.Printf("[export] error persisting event seq=%d: %v", event.SeqNum, err)
-				accounting.ProcessingFailures.Add(1)
-			} else {
-				accounting.EventsProcessed.Add(1)
-			}
+			processEvent(event, false)
 		}
 	}
 }

@@ -38,6 +38,12 @@ type Record struct {
 	Mode          string    `json:"mode"` // "audit" or "enforce"
 	ContainerID   string    `json:"container_id"`
 	ContainerName string    `json:"container_name"`
+	Runtime       string    `json:"runtime,omitempty"`
+	NodeName      string    `json:"node_name,omitempty"`
+	Namespace     string    `json:"namespace,omitempty"`
+	PodName       string    `json:"pod_name,omitempty"`
+	PodUID        string    `json:"pod_uid,omitempty"`
+	Tenant        string    `json:"tenant,omitempty"`
 	CgroupID      uint64    `json:"cgroup_id"`
 	TGID          uint32    `json:"tgid"`
 	LocalPID      int       `json:"local_pid,omitempty"`
@@ -435,6 +441,12 @@ func (e *Engine) Execute(alert *detection.Alert) *Record {
 		Mode:          e.cfg.Mode,
 		ContainerID:   ev.ContainerID,
 		ContainerName: ev.ContainerName,
+		Runtime:       ev.Runtime,
+		NodeName:      ev.NodeName,
+		Namespace:     ev.Namespace,
+		PodName:       ev.PodName,
+		PodUID:        ev.PodUID,
+		Tenant:        ev.Tenant,
 		CgroupID:      ev.CgroupID,
 		TGID:          ev.TGID,
 		Comm:          ev.Comm,

@@ -1,0 +1,11 @@
+FROM busybox:latest
+
+WORKDIR /opt/containerguard
+
+COPY build/bin/containerguard-static /usr/local/bin/containerguard
+COPY bpf/execve_events.o /opt/containerguard/bpf/execve_events.o
+COPY configs/containerguard-g1.yaml /etc/containerguard/default.yaml
+
+RUN chmod 0755 /usr/local/bin/containerguard && chmod 0644 /opt/containerguard/bpf/execve_events.o
+
+ENTRYPOINT ["/usr/local/bin/containerguard"]

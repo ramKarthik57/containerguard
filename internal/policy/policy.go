@@ -87,12 +87,29 @@ type RuleDefinition struct {
 	Conditions       RuleConditions `yaml:"conditions"`
 }
 
+// KubernetesConfig configures Kubernetes/containerd discovery, tenant mapping, and shared-kernel guards.
+type KubernetesConfig struct {
+	Enabled                bool              `yaml:"enabled"`
+	InCluster              bool              `yaml:"in_cluster"`
+	KubeconfigPath         string            `yaml:"kubeconfig_path"`
+	ClusterName            string            `yaml:"cluster_name"`
+	NodeName               string            `yaml:"node_name"`
+	NodeCgroupScope        bool              `yaml:"node_cgroup_scope"`
+	CgroupRoot             string            `yaml:"cgroup_root"`
+	SyncInterval           time.Duration     `yaml:"sync_interval"`
+	IgnoreExternalClusters bool              `yaml:"ignore_external_clusters"`
+	TenantPodLabelKeys     []string          `yaml:"tenant_pod_label_keys"`
+	TenantNSLabelKeys      []string          `yaml:"tenant_namespace_label_keys"`
+	TenantNamespaceMap     map[string]string `yaml:"tenant_namespace_map"`
+}
+
 // Config represents the top-level ContainerGuard policy configuration.
 type Config struct {
 	Version    string           `yaml:"version"`
 	Daemon     DaemonConfig     `yaml:"daemon"`
 	Mitigation MitigationConfig `yaml:"mitigation"`
 	Export     ExportConfig     `yaml:"export"`
+	Kubernetes KubernetesConfig `yaml:"kubernetes"`
 	Rules      []RuleDefinition `yaml:"rules"`
 }
 
@@ -134,6 +151,22 @@ func DefaultConfig() *Config {
 				URL:     "",
 				Timeout: 3 * time.Second,
 			},
+		},
+		Kubernetes: KubernetesConfig{
+			Enabled:                false,
+			InCluster:              false,
+			CgroupRoot:             "/sys/fs/cgroup",
+			SyncInterval:           2 * time.Second,
+			IgnoreExternalClusters: true,
+			TenantPodLabelKeys: []string{
+				"containerguard.io/tenant",
+				"tenant.containerguard.io/name",
+			},
+			TenantNSLabelKeys: []string{
+				"containerguard.io/tenant",
+				"tenant.containerguard.io/name",
+			},
+			TenantNamespaceMap: map[string]string{},
 		},
 		Rules: nil,
 	}
