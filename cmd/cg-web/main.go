@@ -70,6 +70,9 @@ type StatusResponse struct {
 	ControlsEnabled bool               `json:"controls_enabled"`
 	DaemonCtrlState string             `json:"daemon_controls"`
 	BindAddr        string             `json:"bind_addr"`
+	DBPath          string             `json:"db_path"`
+	DemoMode        string             `json:"demo_mode"`
+	LiveTelemetry   bool               `json:"live_telemetry"`
 	LastUpdated     string             `json:"last_updated"`
 }
 
@@ -423,7 +426,14 @@ func (s *Server) getContainers() []ContainerInfo {
 }
 
 func (s *Server) buildStatusSnapshot() StatusResponse {
-	metrics := s.scrapeMetrics()
+	demoMode := "live"
+	if strings.Contains(s.cfg.DBPath, "gate_g") || strings.Contains(s.cfg.DBPath, "g4_run_") || strings.Contains(s.cfg.DBPath, "g3_run_") || strings.Contains(s.cfg.DBPath, "g2_run_") {
+		demoMode = "historical"
+	}
+	metrics := make(map[string]float64)
+	if demoMode != "historical" {
+		metrics = s.scrapeMetrics()
+	}
 	containers := s.getContainers()
 	kernelOut, _ := exec.Command("uname", "-r").Output()
 
@@ -433,6 +443,10 @@ func (s *Server) buildStatusSnapshot() StatusResponse {
 	invSat := len(metrics) > 0 && metrics["containerguard_loss_invariant_satisfied"] == 1
 
 	proof := fmt.Sprintf("%.0f (Hooks) = %.0f (Submissions) + %.0f (Drops)", hooks, submits, drops)
+	if demoMode == "historical" {
+		proof = "N/A — Historical Playback"
+		invSat = false
+	}
 
 	return StatusResponse{
 		DaemonRunning:   len(metrics) > 0,
@@ -445,6 +459,9 @@ func (s *Server) buildStatusSnapshot() StatusResponse {
 		ControlsEnabled: s.cfg.EnableControls,
 		DaemonCtrlState: "disabled",
 		BindAddr:        s.cfg.BindAddr,
+		DBPath:          s.cfg.DBPath,
+		DemoMode:        demoMode,
+		LiveTelemetry:   len(metrics) > 0,
 		LastUpdated:     time.Now().UTC().Format("15:04:05 UTC"),
 	}
 }

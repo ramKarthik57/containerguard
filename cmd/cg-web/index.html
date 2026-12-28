@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ContainerGuard Enterprise v2.0 - Security Telemetry Console</title>
+  <title>ContainerGuard — Runtime Security & Contention Console (First Review Prototype)</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -21,11 +21,8 @@
     }
   </script>
   <style>
-    body { background-color: #F8FAFC; color: #0F172A; }
-    .custom-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
-    .custom-scroll::-webkit-scrollbar-track { background: #F1F5F9; border-radius: 4px; }
-    .custom-scroll::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 4px; }
-    .custom-scroll::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
+    body.presentation-mode { zoom: 1.08; }
+    section[id], div[id] { scroll-margin-top: 220px; }
   </style>
 </head>
 <body class="font-sans antialiased min-h-screen flex flex-col bg-slate-50 text-slate-900 custom-scroll">
@@ -34,39 +31,45 @@
   <div id="toast-container" class="fixed top-5 right-5 z-50 flex flex-col gap-2 max-w-sm pointer-events-none"></div>
 
   <!-- Top Navigation Header -->
-  <header class="bg-white border-b border-slate-200 sticky top-0 z-40 px-6 py-3.5 shadow-sm">
-    <div class="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-      
-      <!-- Brand & Kernel Info -->
-      <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white font-bold font-mono text-base shadow-sm">
-          CG
-        </div>
-        <div>
-          <div class="flex items-center gap-2">
-            <h1 class="text-base font-bold text-slate-900 tracking-tight">ContainerGuard</h1>
-            <span class="text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium border border-blue-200">v2.0 (Hardened)</span>
-            <span id="mode-badge" class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono font-semibold border border-slate-300">READ-ONLY</span>
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-xs">
+    <div class="max-w-7xl mx-auto px-6 py-3 flex flex-col gap-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 shrink-0 rounded-xl bg-blue-600 flex items-center justify-center text-white font-bold font-mono text-base shadow-sm">CG</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-base font-bold text-slate-900 tracking-tight whitespace-nowrap">ContainerGuard</h1>
+            <span class="whitespace-nowrap text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium border border-blue-200">v2.0 (Hardened)</span>
+            <span id="mode-badge" class="whitespace-nowrap text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono font-semibold border border-slate-300">READ-ONLY</span>
           </div>
-          <p class="text-xs text-slate-500 font-mono mt-0.5">Kernel: <span id="kernel-ver" class="text-slate-700 font-semibold">Linux WSL2</span> &bull; Bind: <span id="bind-addr" class="text-slate-700">127.0.0.1</span></p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="demo-mode-badge" class="whitespace-nowrap text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 font-bold border border-amber-300">HISTORICAL PLAYBACK</span>
+          <button onclick="document.body.classList.toggle('presentation-mode'); const sim = document.getElementById('sim-lab-section'); if (sim) sim.style.display = document.body.classList.contains('presentation-mode') ? 'none' : ''; this.textContent = document.body.classList.contains('presentation-mode') ? 'Standard View' : 'Presentation View';" id="btn-presentation" class="whitespace-nowrap text-xs font-semibold px-3 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition">Presentation View</button>
+          <span class="whitespace-nowrap text-xs font-mono text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200" id="last-update">--:--:--</span>
         </div>
       </div>
-
-      <!-- Center Loss Invariant Status Pill -->
-      <div class="flex items-center gap-2.5 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2 shadow-xs">
-        <span id="daemon-pulse" class="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
-        <div class="text-xs">
-          <span class="font-bold text-emerald-900 uppercase tracking-wide">Kernel Invariant:</span>
-          <span id="proof-text" class="font-mono font-semibold text-emerald-700 ml-1">Loading real telemetry...</span>
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+        <p class="text-xs text-slate-500 font-mono whitespace-nowrap">Kernel: <span id="kernel-ver" class="text-slate-700 font-semibold">Linux WSL2</span> &bull; Bind: <span id="bind-addr" class="text-slate-700">127.0.0.1</span></p>
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1 shadow-xs whitespace-nowrap">
+            <span id="daemon-pulse" class="w-2 h-2 rounded-full bg-amber-500 shrink-0"></span>
+            <div class="text-xs">
+              <span class="font-bold text-emerald-900 uppercase tracking-wide">Kernel Invariant:</span>
+              <span id="proof-text" class="font-mono font-semibold text-emerald-700 ml-1">Loading real telemetry...</span>
+            </div>
+          </div>
+          <span class="whitespace-nowrap text-xs font-mono px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200">Daemon Controls: Disabled (G0)</span>
         </div>
       </div>
-
-      <!-- Action Buttons & Clock (daemon controls permanently disabled for Gate G0) -->
-      <div class="flex items-center gap-3">
-        <span class="text-xs font-mono px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 border border-slate-200">Daemon Controls: Disabled (G0)</span>
-        <span class="text-xs font-mono text-slate-500 bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200" id="last-update">--:--:--</span>
-      </div>
-
+      <nav class="flex flex-wrap items-center gap-3 pt-1.5 border-t border-slate-100 text-xs font-medium text-slate-600">
+        <a href="#sec-monitoring" class="hover:text-blue-700">Monitoring</a>
+        <a href="#sec-attribution" class="hover:text-blue-700">Attribution</a>
+        <a href="#sec-resources" class="hover:text-blue-700">Resources</a>
+        <a href="#sec-correlation" class="hover:text-blue-700">Correlation</a>
+        <a href="#sec-containment" class="hover:text-blue-700">Dry-Run Decisions</a>
+        <a href="#sec-evidence" class="hover:text-blue-700">Evidence</a>
+        <a href="#historical-reference-section" class="hover:text-blue-700">Historical Evaluation</a>
+      </nav>
     </div>
   </header>
 
@@ -134,7 +137,7 @@
     </div>
 
     <!-- Section 2: Interactive Threat & Containment Simulation Lab -->
-    <div class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+    <div id="sim-lab-section" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-200 gap-3">
         <div>
           <h2 class="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -232,7 +235,7 @@
         <div class="flex items-center justify-between pb-3 border-b border-slate-200">
           <div class="flex items-center gap-2">
             <span class="w-2 h-2 rounded-full bg-blue-500"></span>
-            <h3 class="text-sm font-bold text-slate-900">Live eBPF Kernel Events</h3>
+            <div id="sec-monitoring"></div><h3 id="events-heading" class="text-sm font-bold text-slate-900">Live eBPF Kernel Events</h3>
             <span id="events-count" class="text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-bold font-mono border border-blue-200">0</span>
           </div>
           <button onclick="fetchEvents()" class="text-xs text-blue-600 hover:text-blue-800 font-medium">Refresh</button>
@@ -276,7 +279,7 @@
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
         <div>
-          <h3 class="text-sm font-bold text-slate-900">Monitored Docker Containers</h3>
+          <h3 class="text-sm font-bold text-slate-900" id="sec-attribution">Monitored Docker Containers</h3>
           <p class="text-xs text-slate-500">Real-time status via Docker engine socket and cgroup v2 inodes.</p>
         </div>
         <span class="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full font-medium flex items-center gap-1.5">
@@ -305,7 +308,7 @@
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-200 gap-2">
         <div>
-          <h3 class="text-sm font-bold text-slate-900">Workload Resource Telemetry &amp; PSI (CPU, Memory, I/O, Pressure)</h3>
+          <h3 class="text-sm font-bold text-slate-900"><span id="sec-resources">Workload Resource Telemetry &amp; PSI</span> (CPU, Memory, I/O, Pressure)</h3>
           <p class="text-xs text-slate-500">Read-only cgroup v2 utilization, throttling, I/O throughput, and PSI windows per canonical container.</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -343,13 +346,13 @@
       </div>
     </div>
 
-    <!-- Section 4B: Gate G3 Cross-Tenant Impact Correlation (Audit-Only Explainable View) -->
+    <!-- Section 4B: Gate G3 <span id="sec-correlation">Cross-Tenant Impact Correlation</span> (Audit-Only Explainable View) -->
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col md:flex-row md:items-center justify-between pb-3 border-b border-slate-200 gap-3">
         <div>
           <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
             <svg class="w-4 h-4 text-rose-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-            Cross-Tenant Impact Correlation (Gate G3 &bull; Audit-Only)
+            <span id="sec-correlation">Cross-Tenant Impact Correlation</span> (Gate G3 &bull; Audit-Only)
           </h3>
           <p class="text-xs text-slate-500">Time-aligned workload deviations vs pre-event baselines. Heuristic Impact Index is non-probabilistic; temporal coincidence &ne; causal proof.</p>
         </div>
@@ -390,7 +393,7 @@
     <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm">
       <div class="flex flex-col md:flex-row md:items-center justify-between pb-3 border-b border-slate-200 gap-2">
         <div>
-          <h3 class="text-sm font-bold text-slate-900">Reversible Containment &amp; Dry-Run Decisions (Gate G4)</h3>
+          <h3 class="text-sm font-bold text-slate-900" id="sec-containment">Reversible Containment &amp; Dry-Run Decisions (Gate G4)</h3>
           <p class="text-xs text-slate-500">Audit-only / dry-run plans linked to finalized correlation IDs. Live enforcement remains disabled by default.</p>
         </div>
       </div>
@@ -418,9 +421,9 @@
         <div>
           <h3 class="text-sm font-bold text-slate-900 flex items-center gap-2">
             <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"></path></svg>
-            SQLite WAL Evidence Explorer (Allowlisted Queries)
+            <span id="sec-evidence">SQLite WAL Evidence Explorer</span> (Allowlisted Queries)
           </h3>
-          <p class="text-xs text-slate-500">Bounded parameterized views from <code class="bg-slate-100 text-slate-700 px-1 py-0.5 rounded font-mono">docs/evidence/containerguard_evidence.db</code>.</p>
+          <p class="text-xs text-slate-500">Bounded parameterized views from <code class="bg-slate-100 text-slate-700 px-1 py-0.5 rounded font-mono" id="evidence-db-label">docs/evidence/containerguard_evidence.db</code>.</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <select id="query-limit" class="text-xs px-2 py-1.5 rounded-lg bg-slate-50 border border-slate-300 font-mono text-slate-700">
@@ -444,6 +447,31 @@
         <table class="w-full text-left" id="sql-table"></table>
       </div>
     </div>
+
+    <!-- Verified Historical Reference: Gate G4 Positive Contention & Gate G5 Retrospective Evaluation -->
+    <section id="historical-reference-section" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
+        <div>
+          <h2 class="text-base font-bold text-slate-900">Verified Historical Reference — Gate G4 Positive Contention &amp; Gate G5 Evaluation</h2>
+          <p class="text-xs text-slate-500 mt-0.5">Archived experimental baseline (distinct from live monitoring; reproduced via <code class="font-mono bg-slate-100 px-1 rounded">scripts/gate_g5_eval.py</code>)</p>
+        </div>
+        <span class="text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 font-bold border border-amber-300 self-start sm:self-auto">HISTORICAL VERIFIED EVIDENCE</span>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2">
+          <div class="text-xs font-bold text-slate-700 uppercase tracking-wide">Gate G4 Positive Contention &amp; Dry-Run Plan</div>
+          <div class="text-sm font-semibold text-slate-900">alpha-corp (g3-alpha-source) &rarr; beta-payments (g3-beta-victim-w1)</div>
+          <div class="text-xs text-slate-600">Node: <span class="font-mono">containerguard-g1-worker</span> &bull; Impact Index: <span class="font-bold text-emerald-700">1.000 (high)</span></div>
+          <div class="text-xs text-slate-600">Dry-Run Decision: <span class="font-mono font-semibold text-amber-800">dry_run_planned</span> (<span class="font-mono">cpu.max 100000 100000 &rarr; 10000 100000</span>)</div>
+        </div>
+        <div class="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2">
+          <div class="text-xs font-bold text-slate-700 uppercase tracking-wide">Gate G5 Retrospective Evaluation (G2–G4 Archive)</div>
+          <div class="text-sm font-semibold text-slate-900">3,532 Total Reconciled Records (PRAGMA integrity_check = ok)</div>
+          <div class="text-xs text-slate-600">2,295 events &bull; 1,217 resource samples &bull; 19 correlations &bull; 1 dry-run plan</div>
+          <div class="text-xs text-slate-600">Victim Latency Burst: <span class="font-bold text-rose-700">+168.5%</span> (31.14 ms &rarr; 83.60 ms) &bull; Avg Correlation: <span class="font-mono">62.47 &mu;s</span></div>
+        </div>
+      </div>
+    </section>
 
   </main>
 
@@ -537,6 +565,32 @@
       document.getElementById('bind-addr').textContent = data.bind_addr || '127.0.0.1';
       document.getElementById('last-update').textContent = data.last_updated || '--:--:--';
       document.getElementById('proof-text').textContent = data.proof_text || 'No daemon metrics';
+      const demoBadge = document.getElementById('demo-mode-badge');
+      const eventsHeading = document.getElementById('events-heading');
+      const dbPath = String(data.db_path || '');
+      const dbLbl = document.getElementById('evidence-db-label'); if (dbLbl && dbPath) dbLbl.textContent = dbPath;
+      const isHistoricalDb = (data.demo_mode === 'historical') || dbPath.includes('gate_g') || dbPath.includes('g4_run_');
+      const isLive = Boolean(data.live_telemetry) && !isHistoricalDb;
+      if (!isLive) {
+        const hk = document.getElementById('stat-hooks'); if (hk) hk.textContent = 'N/A';
+        const sb = document.getElementById('stat-submits'); if (sb) sb.textContent = 'N/A';
+        const dr = document.getElementById('stat-drops'); if (dr) dr.textContent = 'N/A'; document.getElementById('proof-text').textContent = 'N/A — Historical Playback';
+      }
+      if (demoBadge) {
+        if (isHistoricalDb) {
+          demoBadge.textContent = 'HISTORICAL PLAYBACK — VERIFIED EXPERIMENT';
+          demoBadge.className = 'whitespace-nowrap text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 font-bold border border-amber-300';
+        } else if (isLive) {
+          demoBadge.textContent = 'LIVE MONITORING — AUDIT ONLY';
+          demoBadge.className = 'whitespace-nowrap text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 font-bold border border-emerald-300';
+        } else {
+          demoBadge.textContent = 'LIVE SESSION — TELEMETRY STOPPED';
+          demoBadge.className = 'whitespace-nowrap text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 font-bold border border-slate-300';
+        }
+      }
+      if (eventsHeading) {
+        eventsHeading.textContent = isLive ? 'Live eBPF Kernel Events' : 'Historical eBPF Kernel Events';
+      }
       updateControlState(Boolean(data.controls_enabled));
 
       const m = data.metrics || {};
@@ -546,9 +600,9 @@
       const drops = m['containerguard_ringbuf_reserve_drops_total'] || 0;
       const inv = hasMetrics ? (m['containerguard_loss_invariant_satisfied'] || 0) : null;
 
-      document.getElementById('stat-hooks').textContent = Math.round(hooks).toLocaleString();
-      document.getElementById('stat-submits').textContent = Math.round(submits).toLocaleString();
-      document.getElementById('stat-drops').textContent = Math.round(drops).toLocaleString();
+      if (isLive) document.getElementById('stat-hooks').textContent = Math.round(hooks).toLocaleString();
+      if (isLive) document.getElementById('stat-submits').textContent = Math.round(submits).toLocaleString();
+      if (isLive) document.getElementById('stat-drops').textContent = Math.round(drops).toLocaleString();
       document.getElementById('stat-inv').textContent = inv !== null ? inv.toFixed(2) : '--';
 
       const invBadge = document.getElementById('card-inv-badge');
@@ -611,7 +665,7 @@
           const cname = e.container_name || (e.container_id && e.container_id.length > 5 ? e.container_id.substring(0, 12) : 'host');
           const timeStr = formatTime(e.captured_at || e.timestamp);
           const k8sLine = (e.namespace || e.pod_name || e.node_name)
-            ? `<div class="text-[10px] text-indigo-700 mt-1 truncate">K8s: NS=<span class="font-semibold">${escapeHtml(e.namespace || '-')}</span> Pod=<span class="font-semibold">${escapeHtml(e.pod_name || '-')}</span> Node=<span class="font-semibold">${escapeHtml(e.node_name || '-')}</span> Tenant=<span class="font-semibold">${escapeHtml(e.tenant || 'UNMAPPED')}</span></div>`
+            ? `<div class="text-[10px] text-indigo-700 mt-1 break-words whitespace-normal">K8s: NS=<span class="font-semibold">${escapeHtml(e.namespace || '-')}</span> Pod=<span class="font-semibold">${escapeHtml(e.pod_name || '-')}</span> Node=<span class="font-semibold">${escapeHtml(e.node_name || '-')}</span> Tenant=<span class="font-semibold">${escapeHtml(e.tenant || 'UNMAPPED')}</span></div>`
             : '';
           const stateBadge = e.attribution_state
             ? ` &bull; <span class="font-semibold">${escapeHtml(e.attribution_state)}</span>`
@@ -622,8 +676,8 @@
                 <span class="font-bold text-slate-800 font-mono">#${escapeHtml(e.seq_num || e.id)} &bull; ${escapeHtml(e.comm || 'proc')}</span>
                 <span class="text-[10px] font-mono text-slate-500">${escapeHtml(timeStr)}</span>
               </div>
-              <div class="text-blue-700 font-mono text-[11px] truncate font-medium">${escapeHtml(e.filename || 'n/a')}</div>
-              <div class="text-[10px] text-slate-500 mt-1 truncate">Scope: <span class="font-semibold text-slate-700">${escapeHtml(cname)}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(e.tgid || e.pid || 0)}</span>${stateBadge}</div>
+              <div class="text-blue-700 font-mono text-[11px] break-words whitespace-normal font-medium">${escapeHtml(e.filename || 'n/a')}</div>
+              <div class="text-[10px] text-slate-500 mt-1 break-words whitespace-normal">Scope: <span class="font-semibold text-slate-700">${escapeHtml(cname)}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(e.tgid || e.pid || 0)}</span>${stateBadge}</div>
               ${k8sLine}
             </div>
           `;
@@ -650,7 +704,7 @@
           const target = a.container_name || (a.event && a.event.container_name) || (a.container_id && a.container_id.length > 5 ? a.container_id.substring(0, 12) : 'host');
           const timeStr = formatTime(a.timestamp);
           const k8sMeta = (a.namespace || a.pod_name || a.node_name)
-            ? `<div class="text-[10px] text-indigo-700 mt-1 truncate">NS: <span class="font-semibold">${escapeHtml(a.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(a.pod_name || '-')}</span> &bull; Node: <span class="font-semibold">${escapeHtml(a.node_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(a.tenant || 'UNMAPPED')}</span></div>`
+            ? `<div class="text-[10px] text-indigo-700 mt-1 break-words whitespace-normal">NS: <span class="font-semibold">${escapeHtml(a.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(a.pod_name || '-')}</span> &bull; Node: <span class="font-semibold">${escapeHtml(a.node_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(a.tenant || 'UNMAPPED')}</span></div>`
             : '';
           return `
             <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 hover:border-red-300 transition">
@@ -662,7 +716,7 @@
                 </div>
               </div>
               <div class="text-slate-900 font-semibold text-xs font-sans">${escapeHtml(a.title)}</div>
-              <div class="text-[11px] text-slate-500 mt-1.5 truncate">Target: <span class="font-semibold text-slate-800">${escapeHtml(target)}</span> &bull; Action: <span class="text-blue-700 font-semibold uppercase">${escapeHtml(act)}</span></div>
+              <div class="text-[11px] text-slate-500 mt-1.5 break-words whitespace-normal">Target: <span class="font-semibold text-slate-800">${escapeHtml(target)}</span> &bull; Action: <span class="text-blue-700 font-semibold uppercase">${escapeHtml(act)}</span></div>
               ${k8sMeta}
             </div>
           `;
@@ -689,7 +743,7 @@
           const act = m.action_taken || m.action || 'alert';
           const timeStr = formatTime(m.timestamp);
           const k8sMeta = (m.namespace || m.pod_name || m.tenant)
-            ? `<div class="text-[10px] text-indigo-700 mt-0.5 truncate">NS: <span class="font-semibold">${escapeHtml(m.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(m.pod_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(m.tenant || 'UNMAPPED')}</span></div>`
+            ? `<div class="text-[10px] text-indigo-700 mt-0.5 break-words whitespace-normal">NS: <span class="font-semibold">${escapeHtml(m.namespace || '-')}</span> &bull; Pod: <span class="font-semibold">${escapeHtml(m.pod_name || '-')}</span> &bull; Tenant: <span class="font-semibold">${escapeHtml(m.tenant || 'UNMAPPED')}</span></div>`
             : '';
           return `
             <div class="p-3 rounded-lg bg-slate-50 border border-slate-200 hover:border-emerald-300 transition">
@@ -700,8 +754,8 @@
                   <span class="text-[10px] font-bold px-2 py-0.5 rounded ${m.success ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-red-100 text-red-800'}">${m.success ? 'OK' : 'SKIPPED'}</span>
                 </div>
               </div>
-              <div class="text-slate-700 text-[11px] truncate">${escapeHtml(m.message)}</div>
-              <div class="text-[10px] text-slate-500 mt-1 truncate">Action: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(act)}</span> &bull; Mode: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(m.mode || 'audit')}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(m.tgid || 0)}</span></div>
+              <div class="text-slate-700 text-[11px] break-words whitespace-normal">${escapeHtml(m.message)}</div>
+              <div class="text-[10px] text-slate-500 mt-1 break-words whitespace-normal">Action: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(act)}</span> &bull; Mode: <span class="font-semibold text-slate-700 uppercase">${escapeHtml(m.mode || 'audit')}</span> &bull; TGID: <span class="font-semibold text-slate-700 font-mono">${escapeHtml(m.tgid || 0)}</span></div>
               ${k8sMeta}
             </div>
           `;
@@ -775,7 +829,7 @@
 
         const thead = '<thead><tr class="border-b border-slate-300 text-slate-600 bg-slate-100 font-semibold">' + data.columns.map(c => `<th class="p-2.5">${escapeHtml(c)}</th>`).join('') + '</tr></thead>';
         const tbody = '<tbody class="divide-y divide-slate-200">' + data.rows.map(row => {
-          return '<tr class="hover:bg-white">' + data.columns.map(c => `<td class="p-2.5 truncate max-w-xs text-slate-800">${escapeHtml(row[c] !== null ? row[c] : 'null')}</td>`).join('') + '</tr>';
+          return '<tr class="hover:bg-white">' + data.columns.map(c => `<td class="p-2.5 break-words whitespace-normal max-w-xs text-slate-800">${escapeHtml(row[c] !== null ? row[c] : 'null')}</td>`).join('') + '</tr>';
         }).join('') + '</tbody>';
 
         table.innerHTML = thead + tbody;
@@ -899,7 +953,7 @@
               <td class="py-2.5 px-3">${memCell}</td>
               <td class="py-2.5 px-3">${ioCell}</td>
               <td class="py-2.5 px-3">${psiCell}</td>
-              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${escapeHtml(statusPill)} (${escapeHtml(formatTime(s.timestamp))})</span></td>
+              <td class="py-2.5 px-3"><span class="inline-block whitespace-nowrap px-2 py-0.5 rounded-full text-[10px] border ${badgeCls}">${escapeHtml(statusPill)} (${escapeHtml(formatTime(s.timestamp))})</span></td>
             </tr>
           `;
         }).join('');
